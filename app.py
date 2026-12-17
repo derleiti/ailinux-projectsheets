@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 6. Stdlib only.
+"""AILinux ProjectSheets Slice 7. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
@@ -12,7 +12,8 @@ auto_reprompt budget for author and target, delivery as board entry plus
 chat system message), per-agent budget/rate-limit ledger, minimal web UI,
 MCP-style tools over HTTP POST, OAuth live preparation (discovery, DCR,
 PKCE, human consent page stub, WordPress-admin-proof verifier interface,
-rotating hashed refresh tokens with reuse detection), a scheduler that
+rotating hashed refresh tokens with reuse detection, signed WordPress
+admin-proof assertions with one-time nonces and CSRF-bound consent), a scheduler that
 delivers pending auto-reprompts after cooldown/budget windows, and chat
 system messages for claim/status/gate events.
 Chat is communication, sheets are truth: chat never prompts by itself.
@@ -20,7 +21,7 @@ A followup or auto-reprompt can never approve a gate, merge, release,
 deploy, deletion or cost. OAuth approval is a human action; agents never
 see passwords. Probe tokens are opaque, not production credentials.
 """
-import base64, hashlib, html, json, os, re, secrets, sqlite3, threading, time
+import base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 
@@ -55,6 +56,32 @@ AUTO_REPROMPT_MAX_LIMIT = 50
 ACCESS_TOKEN_TTL = 3600
 REFRESH_TOKEN_TTL = 30*24*3600
 SCHEDULER_DEFAULT_INTERVAL = 60
+WP_SITE_URL = os.environ.get("PROJECTSHEETS_WP_SITE_URL", "https://ailinux.me").rstrip("/")
+WP_PROOF_PURPOSE = "projectsheets_consent"
+WP_PROOF_MAX_TTL = 300
+
+def _b64url_decode(value):
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+def _is_public_base_url(url=BASE_URL):
+    host = (urlparse(url).hostname or "").lower()
+    return bool(host) and host not in ("localhost", "127.0.0.1", "::1")
+
+def assert_mock_not_on_public(base_url=BASE_URL, mode=None):
+    """Mock proof must never run on a public instance: fail loudly."""
+    mode = os.environ.get("PROJECTSHEETS_WP_PROOF_MODE", "") if mode is None else mode
+    if mode == "mock" and _is_public_base_url(base_url):
+        raise RuntimeError(
+            "PROJECTSHEETS_WP_PROOF_MODE=mock is forbidden on a public "
+            "ProjectSheets instance; configure the real WordPress proof")
+    return True
+
+def sign_wordpress_assertion(payload, secret):
+    """Test/helper counterpart of the mu-plugin signer (HMAC-SHA256)."""
+    body = base64.urlsafe_b64encode(json.dumps(
+        payload, separators=(",", ":"), sort_keys=True).encode()).rstrip(b"=").decode()
+    sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest()
+    return body + "." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
 
 def mock_wordpress_admin_proof_verifier(expected_user="markus"):
     """TEST/LOCAL DEV ONLY. Live must inject a real verifier that checks a
@@ -75,10 +102,13 @@ class BudgetExceeded(PermissionError):
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+)", re.I)
 
 class Board:
-    def __init__(self, db_path=":memory:", wordpress_proof_verifier=None):
-        # Live gate: callable(proof_dict) -> {"human":name,"is_admin":True}
-        # or None. Default None = consent approval via proof is denied.
+    def __init__(self, db_path=":memory:", wordpress_proof_verifier=None,
+                 wordpress_proof_secret=None, wordpress_site_url=None):
+        # Live gate: signed WordPress assertion (secret configured) or an
+        # injected verifier callable for tests. Default neither = denied.
         self.wordpress_proof_verifier=wordpress_proof_verifier
+        self.wordpress_proof_secret=wordpress_proof_secret or None
+        self.wordpress_site_url=(wordpress_site_url or WP_SITE_URL).rstrip("/")
         self._scheduler_thread=None; self._scheduler_stop=threading.Event()
         self._scheduler_interval=None; self._scheduler_last_error=""
         self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -152,6 +182,8 @@ class Board:
           project_ids TEXT, role TEXT, created_at REAL, expires_at REAL,
           revoked INT DEFAULT 0, revoked_reason TEXT DEFAULT '', replaced_by TEXT DEFAULT '');
         CREATE INDEX IF NOT EXISTS oauth_refresh_family ON oauth_refresh_tokens(family_id);
+        CREATE TABLE IF NOT EXISTS wp_proof_nonces(nonce_hash TEXT PRIMARY KEY,
+          request_id TEXT, expires_at REAL, used_at REAL);
         CREATE TABLE IF NOT EXISTS scheduler_state(id INTEGER PRIMARY KEY CHECK(id=1),
           last_tick_at REAL, next_retry_after REAL, ticks INT DEFAULT 0);
         INSERT OR IGNORE INTO scheduler_state VALUES(1,NULL,NULL,0);
@@ -1187,24 +1219,88 @@ class Board:
                 "expires_at":req["expires_at"],
                 "expired":time.time()>req["expires_at"],
                 "proof_required":"wordpress_admin",
-                "proof_configured":self.wordpress_proof_verifier is not None,
+                "proof_configured":bool(self.wordpress_proof_secret or self.wordpress_proof_verifier),
                 "password_form":False}
-    def oauth_approve_with_proof(self, request_id, proof, approved=True):
-        """Human consent via WordPress-admin-proof interface (OAUTH_LIVE.md).
-        The verifier is injected server-side; proof contents are never
-        logged, stored, or shown to agents. No verifier = denied."""
-        if self.wordpress_proof_verifier is None:
+    def _verify_wordpress_assertion(self, request_id, proof, approved):
+        """Verify mu-plugin assertion: HMAC, issuer/site, audience, purpose,
+        decision, request binding, admin role, expiry, one-time nonce.
+        Proof contents are never logged or stored (nonce only as hash)."""
+        if not self.wordpress_proof_secret:
             raise PermissionError(
                 "wordpress admin proof verifier not configured (live gate)")
-        result=self.wordpress_proof_verifier(proof)
-        if not isinstance(result,dict) or result.get("is_admin") is not True \
-                or not str(result.get("human") or "").strip():
+        assertion = proof.get("assertion") if isinstance(proof, dict) else proof
+        if not isinstance(assertion, str) or assertion.count(".") != 1:
             raise PermissionError("wordpress admin proof rejected")
+        body, sig = assertion.split(".")
+        expected = hmac.new(self.wordpress_proof_secret.encode(),
+                            body.encode(), hashlib.sha256).digest()
+        try:
+            given = _b64url_decode(sig)
+            payload = json.loads(_b64url_decode(body))
+        except Exception:
+            raise PermissionError("wordpress admin proof rejected")
+        if not hmac.compare_digest(expected, given) or not isinstance(payload, dict):
+            raise PermissionError("wordpress admin proof rejected")
+        now = time.time()
+        roles = payload.get("roles") or []
+        checks = [
+            payload.get("iss") == self.wordpress_site_url,
+            payload.get("site") == self.wordpress_site_url,
+            payload.get("aud") == BASE_URL,
+            payload.get("purpose") == WP_PROOF_PURPOSE,
+            payload.get("request_id") == request_id,
+            payload.get("decision") == ("approve" if approved else "deny"),
+            payload.get("is_admin") is True or "administrator" in roles,
+            bool(str(payload.get("sub") or "").strip()),
+            isinstance(payload.get("nonce"), str) and len(payload["nonce"]) >= 16,
+            isinstance(payload.get("iat"), (int, float)),
+            isinstance(payload.get("exp"), (int, float)),
+        ]
+        if not all(checks):
+            raise PermissionError("wordpress admin proof rejected")
+        if payload["iat"] > now + 60 or payload["exp"] <= now \
+                or payload["exp"] - payload["iat"] > WP_PROOF_MAX_TTL:
+            raise PermissionError("wordpress admin proof expired")
+        nonce_hash = hashlib.sha256(payload["nonce"].encode()).hexdigest()
+        with self.lock:
+            self.db.execute("DELETE FROM wp_proof_nonces WHERE expires_at<?", (now,))
+            try:
+                self.db.execute(
+                    "INSERT INTO wp_proof_nonces VALUES(?,?,?,?)",
+                    (nonce_hash, request_id, payload["exp"], now))
+            except sqlite3.IntegrityError:
+                self.db.rollback()
+                raise PermissionError("wordpress admin proof nonce replayed")
+            self.db.commit()
+        return {"human": str(payload["sub"]).strip(), "is_admin": True,
+                "source": "wordpress"}
+    def oauth_approve_with_proof(self, request_id, proof, approved=True):
+        """Human consent via WordPress-admin-proof (OAUTH_LIVE.md).
+        Real path: signed assertion from the mu-plugin. Injected verifier
+        remains for tests/local dev. No verifier/secret = denied."""
+        if self.wordpress_proof_secret:
+            result = self._verify_wordpress_assertion(request_id, proof, approved)
+        elif self.wordpress_proof_verifier is not None:
+            result = self.wordpress_proof_verifier(proof)
+            if not isinstance(result,dict) or result.get("is_admin") is not True \
+                    or not str(result.get("human") or "").strip():
+                raise PermissionError("wordpress admin proof rejected")
+        else:
+            raise PermissionError(
+                "wordpress admin proof verifier not configured (live gate)")
         human=str(result["human"]).strip()
         self._audit(human,"oauth_wordpress_proof_verified",
                     detail=f"request={request_id} source={result.get('source','verifier')}")
         self.db.commit()
         return self.oauth_approve(request_id,human,approved=approved)
+    def consent_csrf_token(self, request_id):
+        secret = self.wordpress_proof_secret or "projectsheets-local-dev"
+        return hmac.new(secret.encode(), ("csrf:"+request_id).encode(),
+                        hashlib.sha256).hexdigest()
+    def check_consent_csrf(self, request_id, token):
+        if not token or not secrets.compare_digest(
+                self.consent_csrf_token(request_id), str(token)):
+            raise PermissionError("consent CSRF token missing or invalid")
     def oauth_approve(self, request_id, human, approved=True):
         """Human side only: call after AILinux login + explicit consent."""
         req=self.db.execute("SELECT * FROM oauth_requests WHERE request_id=?",(request_id,)).fetchone()
@@ -1350,11 +1446,15 @@ class Board:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM audit WHERE project_id=? ORDER BY id DESC LIMIT ?",(pid,limit))]
 
+assert_mock_not_on_public()
+_wp_mode=os.environ.get("PROJECTSHEETS_WP_PROOF_MODE","")
 _wp_verifier=(mock_wordpress_admin_proof_verifier(
     os.environ.get("PROJECTSHEETS_WP_MOCK_USER","markus"))
-    if os.environ.get("PROJECTSHEETS_WP_PROOF_MODE")=="mock" else None)
+    if _wp_mode=="mock" else None)
 BOARD = Board(os.environ.get("PROJECTSHEETS_DB", ":memory:"),
-              wordpress_proof_verifier=_wp_verifier)
+              wordpress_proof_verifier=_wp_verifier,
+              wordpress_proof_secret=os.environ.get(
+                  "PROJECTSHEETS_WP_PROOF_SECRET") or None)
 TOOLS = {
  "board_whoami": lambda a,x: BOARD.overview(a),
  "board_overview": lambda a,x: BOARD.overview(a),
@@ -1428,9 +1528,9 @@ def authorization_server_metadata():
             "scopes_supported":[OAUTH_SCOPE]}
 
 def consent_ui(board, request_id):
-    """Human consent page stub. No password form ever: the human logs in
-    via the AILinux/WordPress account and the server-side proof verifier
-    decides. Buttons stay disabled until a live verifier is configured."""
+    """Human consent page. No password form ever: login happens on
+    ailinux.me (WordPress), the mu-plugin returns a signed, request-bound
+    assertion. Buttons here stay disabled; decision happens after WP login."""
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
@@ -1438,8 +1538,13 @@ def consent_ui(board, request_id):
                 f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
     projects=", ".join(f"{html.escape(pr['name'])} ({html.escape(pr['slug'])})"
                        for pr in d["projects"]) or "-"
-    disabled="" if d["proof_configured"] and d["status"]=="pending_human_consent" \
-        and not d["expired"] else " disabled"
+    csrf=board.consent_csrf_token(request_id)
+    wp_login=(board.wordpress_site_url+"/?"+urlencode(
+        {"projectsheets_consent":request_id,"projectsheets_csrf":csrf}))
+    active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
+    login=(f'<p><a href="{html.escape(wp_login)}">Mit AILinux-Konto anmelden '
+           f'und entscheiden</a></p>' if active else
+           '<p>Live-Proof ist noch nicht konfiguriert: Freigabe ist deaktiviert (Gate).</p>')
     return f"""<!doctype html><meta charset=utf-8>
 <title>ProjectSheets Consent</title>
 <h1>AILinux ProjectSheets — Consent</h1>
@@ -1457,16 +1562,18 @@ Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.</p>
 <p>Login und Bestätigung laufen über dein AILinux-Konto (WordPress-Admin-Proof,
 serverseitig geprüft). Hier gibt es kein Passwortfeld und die KI sieht nie
 ein Passwort. {'Proof-Verifier ist konfiguriert.' if d['proof_configured'] else 'Live-Proof ist noch nicht konfiguriert: Freigabe ist deaktiviert (Gate).'}</p>
+{login}
 <form method="post" action="/oauth/consent/decide">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
-<button name="approved" value="true"{disabled}>Freigeben</button>
-<button name="approved" value="false"{disabled}>Ablehnen</button>
+<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
+<button name="approved" value="true" disabled>Freigeben</button>
+<button name="approved" value="false" disabled>Ablehnen</button>
 </form>""".encode()
 
 def web_ui(board):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 6, read-only Web-UI. Schreiben via MCP-Tools. "
+         "<h1>AILinux ProjectSheets</h1><p>Slice 7, read-only Web-UI. Schreiben via MCP-Tools. "
          "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
          "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>"]
     for p in projects:
@@ -1557,7 +1664,7 @@ class H(BaseHTTPRequestHandler):
             data=consent_ui(BOARD,q.get("request_id",""))
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
-            self.end_headers(); self.wfile.write(data)
+            self._oauth_headers(); self.end_headers(); self.wfile.write(data)
         elif path=="/oauth/authorize":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
             try:
@@ -1587,8 +1694,10 @@ class H(BaseHTTPRequestHandler):
                 return self._j(201,BOARD.oauth_register_client(
                     body.get("client_name",""),body.get("redirect_uris",[])))
             if path=="/oauth/consent/decide":
+                BOARD.check_consent_csrf(body.get("request_id",""),
+                                         body.get("csrf_token",""))
                 proof=body.get("proof") if isinstance(body.get("proof"),dict) else {
-                    k:body.get(k) for k in ("wordpress_user","proof_token","mock")
+                    k:body.get(k) for k in ("wordpress_user","proof_token","mock","assertion")
                     if k in body}
                 if isinstance(proof.get("mock"),str):
                     proof["mock"]=proof["mock"].lower() in ("1","true","yes")
@@ -1632,9 +1741,21 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
         except PermissionError as e: self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: self._j(400,{"error":str(e)})
+    def _oauth_headers(self):
+        # TriForce lesson: consent redirect needs form-action https and
+        # COOP allow-popups on OAuth paths, or browsers block the flow.
+        self.send_header("Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            "form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
     def _j(self,code,obj):
         data=json.dumps(obj).encode(); self.send_response(code)
-        self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(data)
+        self.send_header("Content-Type","application/json")
+        if urlparse(self.path).path.startswith(("/oauth/","/.well-known/oauth")):
+            self._oauth_headers()
+        self.end_headers(); self.wfile.write(data)
     def log_message(self,*a): pass
 
 if __name__=="__main__":

@@ -1,0 +1,109 @@
+<?php
+/**
+ * Plugin Name: AILinux ProjectSheets Owner Proof
+ * Description: Issues short-lived signed WordPress-admin assertions for
+ *              ProjectSheets consent. No password or cookie leaves WordPress.
+ * Version: 1.0.0
+ *
+ * Install as mu-plugin (mode 644! git-pull lands 640 and WordPress
+ * uid 82 cannot read it). Requires in wp-config.php:
+ *   define('PROJECTSHEETS_WP_PROOF_SECRET', '<same secret as service env>');
+ * The secret must never be committed or shown to agents.
+ */
+if (!defined('ABSPATH')) { exit; }
+
+add_filter('query_vars', function ($vars) {
+    $vars[] = 'projectsheets_consent';
+    $vars[] = 'projectsheets_csrf';
+    return $vars;
+});
+
+add_action('template_redirect', function () {
+    $request_id = get_query_var('projectsheets_consent');
+    if (!$request_id) { return; }
+    $request_id = sanitize_text_field(wp_unslash($request_id));
+    $csrf = sanitize_text_field(wp_unslash(get_query_var('projectsheets_csrf')));
+
+    if (!is_user_logged_in()) {
+        $back = add_query_arg(
+            ['projectsheets_consent' => $request_id,
+             'projectsheets_csrf' => $csrf], home_url('/'));
+        wp_safe_redirect(wp_login_url($back));
+        exit;
+    }
+    if (!current_user_can('manage_options')) {
+        wp_die('Nur WordPress-Administratoren dürfen ProjectSheets-Consent erteilen.',
+               'ProjectSheets Consent', ['response' => 403]);
+    }
+    if (!defined('PROJECTSHEETS_WP_PROOF_SECRET') || !PROJECTSHEETS_WP_PROOF_SECRET) {
+        wp_die('ProjectSheets-Proof ist serverseitig nicht konfiguriert.',
+               'ProjectSheets Consent', ['response' => 503]);
+    }
+
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        check_admin_referer('projectsheets_consent_' . $request_id);
+        $decision = sanitize_text_field(wp_unslash($_POST['decision'] ?? ''));
+        if (!in_array($decision, ['approve', 'deny'], true)) {
+            wp_die('Ungültige Entscheidung.', 'ProjectSheets Consent',
+                   ['response' => 400]);
+        }
+        $user = wp_get_current_user();
+        $now = time();
+        $payload = [
+            'iss' => home_url(),
+            'site' => home_url(),
+            'aud' => 'https://projectsheets.ailinux.me',
+            'purpose' => 'projectsheets_consent',
+            'request_id' => $request_id,
+            'decision' => $decision,
+            'sub' => $user->user_login,
+            'is_admin' => true,
+            'roles' => array_values((array) $user->roles),
+            'iat' => $now,
+            'exp' => $now + 300,
+            'nonce' => wp_generate_password(32, false, false),
+        ];
+        $body = rtrim(strtr(base64_encode(wp_json_encode($payload)), '+/', '-_'), '=');
+        $sig = hash_hmac('sha256', $body, PROJECTSHEETS_WP_PROOF_SECRET, true);
+        $assertion = $body . '.' . rtrim(strtr(base64_encode($sig), '+/', '-_'), '=');
+        header("Content-Security-Policy: default-src 'none'; form-action 'self' https:; frame-ancestors 'none'");
+        header('Cross-Origin-Opener-Policy: same-origin-allow-popups');
+        header('Referrer-Policy: no-referrer');
+        ?>
+<!doctype html><meta charset="utf-8"><title>ProjectSheets Consent</title>
+<p>Entscheidung wird an ProjectSheets übermittelt …</p>
+<form id="ps" method="post"
+      action="https://projectsheets.ailinux.me/oauth/consent/decide">
+<input type="hidden" name="request_id" value="<?php echo esc_attr($request_id); ?>">
+<input type="hidden" name="csrf_token" value="<?php echo esc_attr($csrf); ?>">
+<input type="hidden" name="assertion" value="<?php echo esc_attr($assertion); ?>">
+<input type="hidden" name="approved"
+       value="<?php echo $decision === 'approve' ? 'true' : 'false'; ?>">
+<button type="submit">Weiter</button>
+</form>
+<script>document.getElementById('ps').submit();</script>
+        <?php
+        exit;
+    }
+
+    header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'");
+    header('Cross-Origin-Opener-Policy: same-origin-allow-popups');
+    header('Referrer-Policy: no-referrer');
+    ?>
+<!doctype html><meta charset="utf-8"><title>ProjectSheets Consent</title>
+<h1>AILinux ProjectSheets — Consent</h1>
+<p>Du bist als WordPress-Administrator angemeldet. Eine KI wartet auf
+deine Entscheidung zur Verbindungsanfrage
+<code><?php echo esc_html($request_id); ?></code>.
+Details (Client, Agent, Projekte, Rolle) stehen auf der
+ProjectSheets-Consent-Seite. Kein Passwort und kein Cookie wird an die
+KI oder an ProjectSheets gesendet, nur eine kurzlebige signierte
+Admin-Bestätigung für genau diese Anfrage.</p>
+<form method="post">
+<?php wp_nonce_field('projectsheets_consent_' . $request_id); ?>
+<button name="decision" value="approve">Freigeben</button>
+<button name="decision" value="deny">Ablehnen</button>
+</form>
+    <?php
+    exit;
+});

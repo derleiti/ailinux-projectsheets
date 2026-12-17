@@ -1,7 +1,9 @@
-# ProjectSheets OAuth — Live-Vorbereitung (Slice 6)
+# ProjectSheets OAuth — Slice 7 WordPress-Admin-Proof
 
-Status: Vorbereitung, **nicht live**. Kein Deploy, keine Domainänderung.
-Live braucht Markus' eigenes Go plus die unten beschriebenen Bausteine.
+Status: Service live seit 2026-12-17 (https://projectsheets.ailinux.me,
+Health/Web-UI 200, MCP ohne Token 401, Mock-Modus auf Prod geprüft
+aus). Slice 7 (echtes Proof) ist Branch/PR; Merge, mu-Plugin-Deploy
+und Service-Restart brauchen je Markus' eigenes Go.
 
 ## Ablauf aus LLM-Sicht
 
@@ -83,11 +85,28 @@ Gate-Ereignisse (angelegt/geändert/Gate-Status) erscheinen als
 Chat-Systemnachrichten (`kind=claim|status|gate`, Autor `system`,
 Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
 
-## Fehlt für Live
+## Slice 7 umgesetzt (Branch/PR)
 
-- Echtes WordPress-Admin-Proof (mu-Plugin + Signaturprüfung) und
-  Consent-UI mit AILinux-Login/Session, CSRF-Schutz auf der Human-Seite.
+- mu-Plugin `wordpress/projectsheets-owner.php`: nach WP-Admin-Login
+  (`manage_options`, WP-Nonce) kurzlebige HMAC-Assertion (User, Site,
+  Audience, Purpose, Request-ID, Decision, Ablauf 300 s, Nonce).
+  Installation als mu-Plugin mit Modus **644**, Secret als
+  `PROJECTSHEETS_WP_PROOF_SECRET` in wp-config.php und gleicher Wert
+  als Service-Env, nie im Repo/Chat/Log.
+- Verifier prüft Signatur, Issuer/Site, Audience, Purpose, Decision,
+  Request-Bindung, Admin-Rolle, Ablauf und Nonce-Einmaligkeit
+  (Nonce nur als Hash gespeichert). Consent-POST braucht CSRF-Token.
+  OAuth-Pfade senden CSP `form-action 'self' https:` und COOP
+  allow-popups.
+- Mock-Modus verweigert Start auf öffentlicher Base-URL.
+- Negativtests: kein Secret, Replay, abgelaufen, kurze Nonce,
+  Nicht-Admin, fremde Request-ID, falsche Decision/Issuer/Audience/
+  Signatur, CSRF ohne Token, Mock auf Prod.
+
+## Fehlt für Live-Consent
+
+- Merge-Go, mu-Plugin-Deploy + Secret setzen + Service-Restart
+  (je eigenes Go, Backup vorher, Zielmaschine ailinux), danach
+  Live-Verifikation: echte KI Register → Authorize → Consent mit
+  WP-Admin → Token → tools/list, Refresh und Widerruf live.
 - Web-UI mit Login/Schreiben, Team-Chat projektübergreifend.
-- GitHub-Repo `ailinux-projectsheets` anlegen.
-- Deploy auf projectsheets.ailinux.me nur mit Markus' eigenem Go
-  (inkl. TLS, Reverse-Proxy, DB-Backup, Rate-Limits am Edge).

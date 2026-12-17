@@ -1,11 +1,11 @@
-# AILinux ProjectSheets — Slice 7 WordPress admin proof
+# AILinux ProjectSheets — Slice 8 real MCP + OAuth redirects
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
 (status/priority/gate/evidence, optimistic locking), atomic single
 active claim per entry, heartbeat expiry, append-only audit
 (DB triggers reject UPDATE/DELETE), secret-like content rejection,
-minimal read-only web UI, MCP-style tools over HTTP POST.
+minimal read-only web UI, real MCP (JSON-RPC) over HTTP POST.
 
 Slice 2 adds task negotiation: first-responder claim stays the default
 for small, clear work. `board_open_negotiation` switches an entry to
@@ -107,10 +107,32 @@ status and gate events appear as chat system messages
 (`kind=claim|status|gate`, author `system`, entry references, no chat
 budget, they prompt nobody).
 
+Slice 8 makes it connectable by a standard MCP client: streamable-HTTP
+MCP on `POST /v1/mcp` (JSON-RPC 2.0 `initialize` with protocolVersion
+negotiation, `notifications/initialized` -> 202, `ping`, `tools/list`
+with honest inputSchemas for all 36 tools, `tools/call` mapping onto
+the same dispatch/grants/budgets/gate rules; unknown method -32601,
+tool errors as `isError` content, no stacktraces/secrets). The legacy
+`{"tool":"board_*","arguments":{...}}` POST stays documented and
+tested on the same endpoint. OAuth authorize now takes only standard
+parameters (`agent` defaults to a normalized client-bound identity,
+project selection happens in consent by the human: checkboxes of
+existing projects plus "create new project", no selection = no
+approval, grants only at the consent decision, signed selection in
+the WordPress assertion, never widening a pre-bound request).
+`GET /oauth/authorize` 302-redirects to consent (OAuth error redirect
+only to registered redirect_uris; identical duplicate
+`resource`/`scope` tolerated, differing duplicates rejected);
+consent decide 302-redirects to the client callback with
+`code`+`state` (deny: `error=access_denied`), code never in a body.
+Scope decision: canonical `projectsheets`, alias `mcp` accepted and
+normalized, discovery advertises both, unknown scopes rejected.
+Token endpoint accepts form-encoded and JSON. Role from authorize is
+always `agent`.
+
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
-web UI at `/`, health at `/health`), tools via POST
-`{"tool":"board_*","arguments":{...}}` with
-`Authorization: Bearer <probe-token>`.
+web UI at `/`, health at `/health`), MCP via POST `/v1/mcp` with
+`Authorization: Bearer <token>`.
 Tools: board_whoami, board_overview, board_project_brief,
 board_ack_brief, board_create_entry, board_list_entries,
 board_get_entry, board_update_entry, board_add_evidence,
@@ -126,12 +148,13 @@ board_auto_reprompt_pause_agent, board_auto_reprompt_run,
 board_scheduler_status (36 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (64 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (73 tests).
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and
-web UI 200, MCP without token 401); Slice 7 consent proof is on a
-branch/PR until Markus approves merge and deploy: protected-resource metadata
+web UI 200, MCP without token 401); Slice 7 was merged (PR #1) and
+deployed 2026-12-17 evening, Slice 8 is branch/PR until Markus
+approves merge and deploy: protected-resource metadata
 (`/.well-known/oauth-protected-resource/v1/mcp`), authorization-server
 metadata (issuer `https://projectsheets.ailinux.me/oauth`, endpoints
 under `/oauth/*`, PKCE S256 only, `token_endpoint_auth_method: none`),
@@ -151,9 +174,10 @@ no unauthenticated HTTP approval endpoint and no password form.
 One consent = one revocable agent identity; grants cover exactly the
 consented projects, no silent expansion.
 
-## Missing for live consent
-Merge + deploy of Slice 7 (mu-plugin install mode 644, shared secret
-in wp-config and service env, service restart), each with Markus'
-own Go, then live verification with a real KI login. Web UI
-write/login and team chat across projects remain open. See
-OAUTH_LIVE.md.
+## Missing for live connect
+Merge + deploy of Slice 8 (mu-plugin update mode 644, service restart
+with backup), each with Markus' own Go, then live verification: real
+connect via the card with Markus' consent (project selection in
+consent), then `tools/list` and a real `tools/call` through the
+connected client. Health 200 alone is not proof. Web UI write/login
+and team chat across projects remain open. See OAUTH_LIVE.md.

@@ -1,9 +1,10 @@
-# ProjectSheets OAuth — Slice 7 WordPress-Admin-Proof
+# ProjectSheets OAuth — Slice 8 echtes MCP + OAuth-Redirects
 
 Status: Service live seit 2026-12-17 (https://projectsheets.ailinux.me,
 Health/Web-UI 200, MCP ohne Token 401, Mock-Modus auf Prod geprüft
-aus). Slice 7 (echtes Proof) ist Branch/PR; Merge, mu-Plugin-Deploy
-und Service-Restart brauchen je Markus' eigenes Go.
+aus). Slice 7 (echtes Proof) ist gemergt (PR #1) und deployt.
+Slice 8 (echtes MCP + Redirects) ist Branch/PR; Merge, mu-Plugin-
+Update und Service-Restart brauchen je Markus' eigenes Go.
 
 ## Ablauf aus LLM-Sicht
 
@@ -16,17 +17,29 @@ und Service-Restart brauchen je Markus' eigenes Go.
    Grants `authorization_code` + `refresh_token`).
 3. Dynamic Client Registration: `POST /oauth/register` mit exakten
    HTTPS-Redirect-URIs (Loopback-HTTP nur für Desktop), kein Client-Secret.
-4. `GET /oauth/authorize` mit PKCE-Challenge, Scope `projectsheets`,
-   Resource, Agent-Name, Projekt-IDs und Rolle. Antwort:
-   `pending_human_consent` plus `consent_url`. **Kein Passwortfeld,
-   das LLM loggt sich nie ein und sieht nie Zugangsdaten.**
-5. Mensch öffnet die Consent-Seite (`GET /oauth/consent?request_id=…`),
+4. `GET /oauth/authorize` nur mit Standard-Parametern
+   (response_type/client_id/redirect_uri/scope/resource/
+   code_challenge/state). Scope kanonisch `projectsheets`, Alias `mcp`
+   akzeptiert und normalisiert, unbekannte Scopes abgelehnt.
+   Identische doppelte `resource`/`scope` toleriert, abweichende
+   Duplikate Fehler. Antwort: **302 auf die Consent-Seite**; Fehler
+   als OAuth-Error-Redirect nur auf registrierte redirect_uri, sonst
+   400 JSON. `agent` optional (Default: normalisierte, client-
+   gebundene Identität aus client_name), Rolle immer `agent`.
+   **Kein Passwortfeld, das LLM loggt sich nie ein.**
+5. Mensch wählt auf der Consent-Seite die Projekte (Checkboxen
+   existierender Projekte und/oder „neues Projekt anlegen"),
    loggt sich mit dem AILinux-Konto ein und bestätigt oder lehnt ab.
-   Die Seite zeigt Client, Agent, Projekte, Rolle, Scope und Resource.
-   Ein Consent = eine widerrufbare Agenten-Identität, Grants exakt für
-   die consentierten Projekte, keine stille Ausweitung.
+   Ohne Auswahl keine Freigabe (Request bleibt pending). Die Auswahl
+   steht in der signierten WP-Assertion und wird beim Approve
+   serverseitig geprüft; Grants entstehen erst mit der Entscheidung,
+   exakt für die gewählten Projekte, keine stille Ausweitung, keine
+   Erweiterung einer vorgebundenen Auswahl. Approve → **302 auf
+   redirect_uri?code=…&state=…**, Deny → `error=access_denied`.
+   Code nur im Redirect, nie im Body/Log.
 6. Nach Freigabe: Einmal-Code (5 Min., gehasht gespeichert) →
-   `POST /oauth/token` mit `grant_type=authorization_code`, PKCE-Verifier,
+   `POST /oauth/token` (form-encoded oder JSON) mit
+   `grant_type=authorization_code`, PKCE-Verifier,
    Client/Redirect/Resource-Bindung → Access-Token (1 h) plus
    Refresh-Token (30 Tage). Nur SHA-256-Hashes werden gespeichert.
 7. Refresh: `POST /oauth/token` mit `grant_type=refresh_token` rotiert
@@ -103,10 +116,27 @@ Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
   Nicht-Admin, fremde Request-ID, falsche Decision/Issuer/Audience/
   Signatur, CSRF ohne Token, Mock auf Prod.
 
-## Fehlt für Live-Consent
+## Slice 8 umgesetzt (Branch/PR)
 
-- Merge-Go, mu-Plugin-Deploy + Secret setzen + Service-Restart
-  (je eigenes Go, Backup vorher, Zielmaschine ailinux), danach
-  Live-Verifikation: echte KI Register → Authorize → Consent mit
-  WP-Admin → Token → tools/list, Refresh und Widerruf live.
+- Echtes MCP: `POST /v1/mcp` JSON-RPC 2.0 (`initialize`,
+  `notifications/initialized` 202, `ping`, `tools/list` 36 Tools mit
+  inputSchemas, `tools/call` über dieselbe Dispatch-Logik inkl.
+  Grants/Budgets/Gates, Fehler als isError, unbekannte Methode
+  -32601, ohne Token 401 + WWW-Authenticate). Legacy
+  `{tool,arguments}` bleibt dokumentiert und getestet. GET/DELETE
+  auf /v1/mcp: 405 (kein SSE).
+- Authorize/Decide-Redirects, Scope-Entscheidung, Projektauswahl im
+  Consent (s. oben), mu-Plugin zeigt Auswahl und signiert sie mit.
+- Tests 73/73 inkl. HTTP-Flow Register → Authorize-302 → Consent →
+  Decide-302 → Token form-encoded → MCP initialize/tools/list/call,
+  Negativtests Auswahl fehlt/erweitert, Duplikate, PKCE falsch,
+  Code-Reuse, fremdes Projekt, Deny.
+
+## Fehlt für Live-Connect
+
+- Merge-Go, mu-Plugin-Update (644) + Service-Restart mit Backup
+  (je eigenes Go, Zielmaschine ailinux), danach Live-Beweis: echter
+  Connect über die Karte mit Markus' Consent inkl. Projektauswahl,
+  dann tools/list und ein echter tools/call über den verbundenen
+  Client. Health 200 allein ist kein Beweis.
 - Web-UI mit Login/Schreiben, Team-Chat projektübergreifend.

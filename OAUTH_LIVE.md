@@ -148,3 +148,27 @@ Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
   dann tools/list und ein echter tools/call über den verbundenen
   Client. Health 200 allein ist kein Beweis.
 - Web-UI mit Login/Schreiben, Team-Chat projektübergreifend.
+
+## Slice 11 Web-UI Login + Owner-Schreiben
+
+- `GET /login` startet eine Einmal-Challenge (10 Min., nur Hash in DB)
+  und schickt den Menschen zur WordPress-Proof-Seite
+  (`?projectsheets_login=…`). Das mu-Plugin (1.2.0) verlangt
+  WP-Admin-Login + WP-Nonce und postet eine signierte Assertion mit
+  eigenem Purpose `projectsheets_web_login`, gebunden an die
+  Challenge, an `POST /login/callback`. Consent-Assertions können
+  nicht einloggen und umgekehrt (Purpose-Trennung, Negativtest).
+- Session: opakes Token, nur SHA-256-Hash in DB, Cookie `ps_session`
+  HttpOnly/Secure/SameSite=Lax, 12 h, Logout widerruft sofort.
+  Jede Schreibaktion braucht Session + per-Session-CSRF-Token.
+- Schreiben nur als Projekt-Owner (`projects.owner` + Owner-Grant):
+  Projekt anlegen (`POST /web/projects`), Eintrag erstellen
+  (`/web/entries`), Eintrag bearbeiten inkl. Status/Evidence/Gate
+  (`/web/entries/update`, Optimistic Locking über Version), Chat
+  posten (`/web/chat`). Agenten und fremde Owner schreiben im Web
+  nichts. Kein Passwortfeld, Secret-Scanner und Audit wie bei MCP.
+- CSP: App setzt `form-action 'self' https://ailinux.me` auf
+  Web-/Login-Seiten; der projectsheets-Vhost muss `/login` wie
+  `/oauth/` von der globalen `form-action 'self'` ausnehmen, und der
+  ailinux.me-Vhost muss `projectsheets_login=` wie
+  `projectsheets_consent=` behandeln, sonst blockiert Chrome still.

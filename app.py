@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 8. Stdlib only.
+"""AILinux ProjectSheets Slice 11. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
@@ -9,7 +9,9 @@ chat per project with entry references, followup-prompt store
 depth max 3), rule-based auto-reprompt delivery of approved followups
 only (off by default per project, owner kill-switch, cooldown, dedup,
 auto_reprompt budget for author and target, delivery as board entry plus
-chat system message), per-agent budget/rate-limit ledger, minimal web UI,
+chat system message), per-agent budget/rate-limit ledger, web UI with
+WordPress-admin-proof owner login (server-side hashed sessions, CSRF on
+every write form; only the project owner writes via web),
 MCP-style tools over HTTP POST, OAuth live preparation (discovery, DCR,
 PKCE, human consent page stub, WordPress-admin-proof verifier interface,
 rotating hashed refresh tokens with reuse detection, signed WordPress
@@ -73,7 +75,11 @@ REFRESH_TOKEN_TTL = 30*24*3600
 SCHEDULER_DEFAULT_INTERVAL = 60
 WP_SITE_URL = os.environ.get("PROJECTSHEETS_WP_SITE_URL", "https://ailinux.me").rstrip("/")
 WP_PROOF_PURPOSE = "projectsheets_consent"
+WP_WEB_LOGIN_PURPOSE = "projectsheets_web_login"
 WP_PROOF_MAX_TTL = 300
+WEB_LOGIN_TTL = 600
+WEB_SESSION_TTL = 12*3600
+WEB_SESSION_COOKIE = "ps_session"
 
 def _b64url_decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
@@ -199,6 +205,11 @@ class Board:
         CREATE INDEX IF NOT EXISTS oauth_refresh_family ON oauth_refresh_tokens(family_id);
         CREATE TABLE IF NOT EXISTS wp_proof_nonces(nonce_hash TEXT PRIMARY KEY,
           request_id TEXT, expires_at REAL, used_at REAL);
+        CREATE TABLE IF NOT EXISTS web_login_challenges(challenge_hash TEXT PRIMARY KEY,
+          created_at REAL, expires_at REAL, used INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS web_sessions(session_hash TEXT PRIMARY KEY,
+          user_login TEXT, created_at REAL, expires_at REAL, revoked INT DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS web_session_user ON web_sessions(user_login,revoked);
         CREATE TABLE IF NOT EXISTS scheduler_state(id INTEGER PRIMARY KEY CHECK(id=1),
           last_tick_at REAL, next_retry_after REAL, ticks INT DEFAULT 0);
         INSERT OR IGNORE INTO scheduler_state VALUES(1,NULL,NULL,0);
@@ -1314,7 +1325,8 @@ class Board:
                 "proof_required":"wordpress_admin",
                 "proof_configured":bool(self.wordpress_proof_secret or self.wordpress_proof_verifier),
                 "password_form":False}
-    def _verify_wordpress_assertion(self, request_id, proof, approved):
+    def _verify_wordpress_assertion(self, request_id, proof, approved,
+                                    purpose=WP_PROOF_PURPOSE):
         """Verify mu-plugin assertion: HMAC, issuer/site, audience, purpose,
         decision, request binding, admin role, expiry, one-time nonce.
         Proof contents are never logged or stored (nonce only as hash)."""
@@ -1340,7 +1352,7 @@ class Board:
             payload.get("iss") == self.wordpress_site_url,
             payload.get("site") == self.wordpress_site_url,
             payload.get("aud") == BASE_URL,
-            payload.get("purpose") == WP_PROOF_PURPOSE,
+            payload.get("purpose") == purpose,
             payload.get("request_id") == request_id,
             payload.get("decision") == ("approve" if approved else "deny"),
             payload.get("is_admin") is True or "administrator" in roles,
@@ -1584,6 +1596,168 @@ class Board:
                 self._audit(row["agent"],"oauth_token_family_revoked")
                 self.db.commit(); return {"revoked":True,"kind":"refresh_token_family"}
             self.db.commit(); return {"revoked":False}
+    # Web UI login + owner writes (Slice 11). Login reuses the signed
+    # WordPress-admin proof with its own purpose, bound to a one-time
+    # challenge; consent assertions can never log in and vice versa.
+    # Sessions are opaque random tokens, only SHA-256 hashes stored.
+    # Every web write needs a valid session, a per-session CSRF token
+    # and project ownership (projects.owner + owner grant). Agents and
+    # other owners get nothing through the web surface.
+    def _proof_configured(self):
+        return bool(self.wordpress_proof_secret
+                    or self.wordpress_proof_verifier is not None)
+    def web_login_csrf_token(self, challenge):
+        secret = self.wordpress_proof_secret or "projectsheets-local-dev"
+        return hmac.new(secret.encode(), ("web-login-csrf:"+challenge).encode(),
+                        hashlib.sha256).hexdigest()
+    def web_login_start(self):
+        if not self._proof_configured():
+            raise PermissionError(
+                "wordpress admin proof verifier not configured (live gate)")
+        challenge = secrets.token_urlsafe(32)
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "DELETE FROM web_login_challenges WHERE expires_at<?", (now,))
+            self.db.execute(
+                "INSERT INTO web_login_challenges VALUES(?,?,?,0)",
+                (hashlib.sha256(challenge.encode()).hexdigest(),
+                 now, now+WEB_LOGIN_TTL))
+            self.db.commit()
+        return {"challenge": challenge,
+                "csrf_token": self.web_login_csrf_token(challenge),
+                "expires_in": WEB_LOGIN_TTL}
+    def web_login_complete(self, challenge, csrf_token, proof):
+        challenge = str(challenge or "")
+        if not challenge or not csrf_token or not secrets.compare_digest(
+                self.web_login_csrf_token(challenge), str(csrf_token)):
+            raise PermissionError("web login CSRF token missing or invalid")
+        digest = hashlib.sha256(challenge.encode()).hexdigest()
+        row = self.db.execute(
+            "SELECT * FROM web_login_challenges WHERE challenge_hash=?",
+            (digest,)).fetchone()
+        if not row or row["used"] or time.time() > row["expires_at"]:
+            raise PermissionError("web login challenge invalid or expired")
+        if self.wordpress_proof_secret:
+            result = self._verify_wordpress_assertion(
+                challenge, proof, True, purpose=WP_WEB_LOGIN_PURPOSE)
+        elif self.wordpress_proof_verifier is not None:
+            result = self.wordpress_proof_verifier(proof)
+            if not isinstance(result, dict) \
+                    or result.get("is_admin") is not True \
+                    or not str(result.get("human") or "").strip():
+                raise PermissionError("wordpress admin proof rejected")
+        else:
+            raise PermissionError(
+                "wordpress admin proof verifier not configured (live gate)")
+        user = str(result["human"]).strip()
+        token = "psweb_" + secrets.token_urlsafe(32)
+        now = time.time()
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE web_login_challenges SET used=1 "
+                "WHERE challenge_hash=? AND used=0", (digest,))
+            if cur.rowcount != 1:
+                self.db.rollback()
+                raise PermissionError("web login challenge already used")
+            self.db.execute(
+                "DELETE FROM web_sessions WHERE expires_at<?", (now,))
+            self.db.execute(
+                "INSERT INTO web_sessions VALUES(?,?,?,?,0)",
+                (hashlib.sha256(token.encode()).hexdigest(), user,
+                 now, now+WEB_SESSION_TTL))
+            self._audit(user, "web_login",
+                        detail=f"source={result.get('source','verifier')}")
+            self.db.commit()
+        return {"session_token": token, "user": user,
+                "expires_in": WEB_SESSION_TTL}
+    def web_session_user(self, token):
+        if not token:
+            return None
+        row = self.db.execute(
+            "SELECT user_login FROM web_sessions WHERE session_hash=? "
+            "AND revoked=0 AND expires_at>?",
+            (hashlib.sha256(str(token).encode()).hexdigest(),
+             time.time())).fetchone()
+        return row[0] if row else None
+    def web_logout(self, token):
+        user = self.web_session_user(token)
+        if not user:
+            return {"logged_out": False}
+        with self.lock:
+            self.db.execute(
+                "UPDATE web_sessions SET revoked=1 WHERE session_hash=?",
+                (hashlib.sha256(str(token).encode()).hexdigest(),))
+            self._audit(user, "web_logout")
+            self.db.commit()
+        return {"logged_out": True, "user": user}
+    def web_csrf_token(self, session_token):
+        secret = self.wordpress_proof_secret or "projectsheets-local-dev"
+        return hmac.new(secret.encode(),
+                        ("web-csrf:"+str(session_token)).encode(),
+                        hashlib.sha256).hexdigest()
+    def check_web_csrf(self, session_token, token):
+        if not session_token or not token or not secrets.compare_digest(
+                self.web_csrf_token(session_token), str(token)):
+            raise PermissionError("web CSRF token missing or invalid")
+    def owner_projects(self, user):
+        return [dict(r) for r in self.db.execute(
+            "SELECT p.* FROM projects p JOIN grants g ON g.project_id=p.id "
+            "WHERE p.owner=? AND g.agent=? AND g.role='owner' ORDER BY p.id",
+            (user, user))]
+    def _require_owner(self, user, pid):
+        row = self.db.execute(
+            "SELECT owner FROM projects WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise KeyError(f"project {pid} not found")
+        if row[0] != user or self.role(user, pid) != "owner":
+            raise PermissionError("web writes are owner-only")
+    def web_create_project(self, user, name, goal=""):
+        name = str(name or "").strip(); goal = str(goal or "").strip()
+        if not name or len(name) > 120:
+            raise ValueError("project name required (max 120 chars)")
+        if len(goal) > 2000:
+            raise ValueError("project goal too long (max 2000 chars)")
+        self._check_secret(name, goal)
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "projekt"
+        base = slug; n = 2
+        while self.db.execute("SELECT 1 FROM projects WHERE slug=?",
+                              (slug,)).fetchone():
+            slug = f"{base}-{n}"; n += 1
+        return self.create_project(slug, name, goal, user)
+    def web_create_entry(self, user, pid, sheet, title, body="",
+                         priority="normal", gate=""):
+        self._require_owner(user, pid)
+        title = str(title or "").strip()
+        if not title or len(title) > 300:
+            raise ValueError("entry title required (max 300 chars)")
+        return self.create_entry(user, pid, sheet, title, str(body or ""),
+                                 priority, str(gate or "").strip())
+    def web_update_entry(self, user, eid, fields, version, status=None,
+                         reason="", evidence=None):
+        entry = self._entry(eid)
+        self._require_owner(user, entry["project_id"])
+        fields = {k: (str(v).strip() if k in ("title", "gate") else v)
+                  for k, v in (fields or {}).items()
+                  if k in ("title", "body", "priority", "gate")}
+        if "title" in fields and (not fields["title"]
+                                  or len(fields["title"]) > 300):
+            raise ValueError("entry title required (max 300 chars)")
+        changed = {k: v for k, v in fields.items() if entry[k] != v}
+        result = None
+        if changed:
+            result = self.update_entry(user, eid, changed, version)
+        elif entry["version"] != version:
+            raise ValueError("version conflict: reload entry")
+        if evidence and str(evidence).strip():
+            result = self.add_evidence(user, eid, str(evidence).strip())
+        if status and status != self._entry(eid)["status"]:
+            result = self.set_status(user, eid, status,
+                                     str(reason or "").strip())
+        return result or self.get_entry(user, eid)
+    def web_chat_post(self, user, pid, body, entry_refs=None):
+        self._require_owner(user, pid)
+        return self.chat_post(user, pid, body, entry_refs or [])
     def overview(self, agent):
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
@@ -1856,14 +2030,64 @@ serverseitig geprüft). Hier gibt es kein Passwortfeld und die KI sieht nie
 ein Passwort.</p>
 {form}""".encode()
 
-def web_ui(board):
+def login_ui(board):
+    """Owner login page. No password form: the button goes to the
+    AILinux WordPress proof page, which returns a signed assertion
+    bound to this one-time challenge (purpose projectsheets_web_login)."""
+    try:
+        start = board.web_login_start()
+    except PermissionError as e:
+        return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Login</title>"
+                "<h1>AILinux ProjectSheets — Login</h1>"
+                f"<p>{html.escape(str(e))}</p>"
+                '<p><a href="/">Zurück zum Board</a></p>').encode()
+    form = f"""<form method="get" action="{html.escape(board.wordpress_site_url)}/">
+<input type="hidden" name="projectsheets_login" value="{html.escape(start['challenge'])}">
+<input type="hidden" name="projectsheets_csrf" value="{html.escape(start['csrf_token'])}">
+<button type="submit">Mit AILinux-Konto anmelden</button>
+</form>"""
+    return f"""<!doctype html><meta charset=utf-8>
+<title>ProjectSheets Login</title>
+<h1>AILinux ProjectSheets — Login</h1>
+<p>Login läuft über dein AILinux-Konto (WordPress-Admin-Proof,
+serverseitig geprüft). Hier gibt es kein Passwortfeld. Schreiben im
+Web darf nur der jeweilige Projekt-Owner; jede Schreibaktion braucht
+Session plus CSRF-Token.</p>
+{form}
+<p><a href="/">Zurück zum Board</a></p>""".encode()
+
+def _options(values, current):
+    return "".join(
+        f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>'
+        f'{html.escape(v)}</option>' for v in values)
+
+def web_ui(board, user=None, csrf="", message=""):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
+    own_ids={p["id"] for p in board.owner_projects(user)} if user else set()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 8, read-only Web-UI. Schreiben via MCP-Tools. "
-         "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
-         "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>"]
+         "<h1>AILinux ProjectSheets</h1>"]
+    if message:
+        out.append(f"<p><strong>{html.escape(message)}</strong></p>")
+    if user:
+        out.append(
+            f"<p>Angemeldet als {html.escape(user)} (Owner-Schreiben aktiv). "
+            f'<form method="post" action="/logout" style="display:inline">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+            "<button type=\"submit\">Abmelden</button></form></p>"
+            "<h2>Neues Projekt</h2>"
+            '<form method="post" action="/web/projects">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+            '<label>Name <input type="text" name="name" maxlength="120" required></label> '
+            '<label>Ziel <input type="text" name="goal" maxlength="2000"></label> '
+            '<button type="submit">Projekt anlegen</button></form>')
+    else:
+        out.append('<p>Read-only Ansicht. <a href="/login">Als Owner anmelden</a>, '
+                   "um Projekte, Einträge und Chat im Web zu schreiben. "
+                   "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
+                   "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>")
     for p in projects:
-        out.append(f"<h2>{html.escape(p['name'])} ({html.escape(p['slug'])})</h2><p>{html.escape(p['goal'] or '')}</p>")
+        own = p["id"] in own_ids
+        out.append(f'<h2 id="project-{p["id"]}">{html.escape(p["name"])} ({html.escape(p["slug"])})</h2><p>{html.escape(p["goal"] or "")}</p>')
         settings=board._auto_settings(p["id"])
         paused=[r[0] for r in board.db.execute(
             "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? AND paused=1 ORDER BY agent",
@@ -1871,6 +2095,18 @@ def web_ui(board):
         out.append(f"<p>Auto-Reprompt: {'an' if settings['enabled'] else 'aus'} "
                    f"(Cooldown {settings['cooldown_seconds']}s"
                    f"{', pausiert: '+html.escape(', '.join(paused)) if paused else ''})</p>")
+        if own:
+            out.append(
+                "<h3>Neuer Eintrag</h3>"
+                '<form method="post" action="/web/entries">'
+                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+                f'<input type="hidden" name="project_id" value="{p["id"]}">'
+                f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, "todo")}</select></label> '
+                '<label>Titel <input type="text" name="title" maxlength="300" required></label> '
+                f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
+                '<label>Gate <input type="text" name="gate" maxlength="120"></label><br>'
+                '<label>Text<br><textarea name="body" rows="3" cols="70"></textarea></label><br>'
+                '<button type="submit">Eintrag erstellen</button></form>')
         for sheet in STANDARD_SHEETS:
             rows=board.db.execute("SELECT * FROM entries WHERE project_id=? AND sheet=? ORDER BY id",(p["id"],sheet)).fetchall()
             out.append(f"<h3>{sheet} ({len(rows)})</h3><ul>")
@@ -1887,7 +2123,27 @@ def web_ui(board):
                           + (" bids:" + ",".join(f"{html.escape(b[0])}({b[1]:.2f})" for b in rows_b) if rows_b else ""))
                 out.append(f"<li>#{e['id']} [{html.escape(e['status'])}/{html.escape(e['priority'])}"
                            f"{' gate='+html.escape(e['gate']) if e['gate'] else ''}] {html.escape(e['title'])}"
-                           f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}</li>")
+                           f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}")
+                if e["body"]:
+                    out.append(f"<br>{html.escape(e['body'])}")
+                if e["evidence"]:
+                    out.append(f"<br>Evidence: {html.escape(e['evidence'])}")
+                if own:
+                    out.append(
+                        f'<details><summary>Eintrag #{e["id"]} bearbeiten</summary>'
+                        '<form method="post" action="/web/entries/update">'
+                        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+                        f'<input type="hidden" name="entry_id" value="{e["id"]}">'
+                        f'<input type="hidden" name="version" value="{e["version"]}">'
+                        f'<label>Titel <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
+                        f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
+                        f'<label>Status <select name="status">{_options(sorted(STATUSES), e["status"])}</select></label> '
+                        f'<label>Gate <input type="text" name="gate" maxlength="120" value="{html.escape(e["gate"] or "", quote=True)}"></label><br>'
+                        f'<label>Text<br><textarea name="body" rows="3" cols="70">{html.escape(e["body"] or "")}</textarea></label><br>'
+                        '<label>Evidence hinzufügen <input type="text" name="evidence" maxlength="1000"></label> '
+                        '<label>Grund (verworfen) <input type="text" name="reason" maxlength="500"></label> '
+                        '<button type="submit">Speichern</button></form></details>')
+                out.append("</li>")
             out.append("</ul>")
             if sheet=="folgeprompts":
                 fus=board.db.execute(
@@ -1918,6 +2174,15 @@ def web_ui(board):
                     out.append(f"<li>#{m['id']} [{when}]{kind} {html.escape(m['author'])}: "
                                f"{html.escape(m['body'])}{html.escape(ref_text)}</li>")
                 out.append("</ul>")
+                if own:
+                    out.append(
+                        '<form method="post" action="/web/chat">'
+                        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+                        f'<input type="hidden" name="project_id" value="{p["id"]}">'
+                        '<label>Chat-Nachricht<br>'
+                        f'<textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label><br>'
+                        '<label>Eintrag-Refs (IDs, Komma) <input type="text" name="entry_refs"></label> '
+                        '<button type="submit">Chat posten</button></form>')
         agents=[r[0] for r in board.db.execute(
             "SELECT agent FROM grants WHERE project_id=? ORDER BY agent",(p["id"],))]
         out.append("<h3>Budgets heute</h3><ul>")
@@ -1935,11 +2200,58 @@ def _append_query(url, params):
     return url+sep+urlencode(params)
 
 class H(BaseHTTPRequestHandler):
+    def _session_token(self):
+        for part in self.headers.get("Cookie","").split(";"):
+            name,sep,value=part.strip().partition("=")
+            if sep and name==WEB_SESSION_COOKIE:
+                return value
+        return ""
+    def _web_headers(self):
+        # Login form submits only to the AILinux WordPress proof page;
+        # write forms stay same-origin. Apache must not intersect this
+        # with a stricter global CSP (vhost widens /login like /oauth/).
+        self.send_header("Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            "form-action 'self' https://ailinux.me; "
+            "frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Cache-Control","no-store")
+    def _html(self,code,data):
+        self.send_response(code)
+        self.send_header("Content-Type","text/html; charset=utf-8")
+        self._web_headers(); self.end_headers(); self.wfile.write(data)
+    def _web_redirect(self,url,cookie=None):
+        self.send_response(303)
+        self.send_header("Location",url)
+        if cookie:
+            self.send_header("Set-Cookie",cookie)
+        self._web_headers(); self.end_headers()
+    def _session_cookie(self,token,max_age=WEB_SESSION_TTL):
+        secure="; Secure" if BASE_URL.startswith("https://") else ""
+        return (f"{WEB_SESSION_COOKIE}={token}; Path=/; HttpOnly; "
+                f"SameSite=Lax; Max-Age={max_age}{secure}")
+    def _require_web_user(self,body):
+        token=self._session_token()
+        user=BOARD.web_session_user(token)
+        if not user:
+            raise PermissionError("web login required")
+        BOARD.check_web_csrf(token,body.get("csrf_token",""))
+        return user
     def do_GET(self):
         parsed=urlparse(self.path); path=parsed.path
         if path in ("/","/index.html"):
-            data=web_ui(BOARD); self.send_response(200)
-            self.send_header("Content-Type","text/html; charset=utf-8"); self.end_headers(); self.wfile.write(data)
+            q={k:v[0] for k,v in parse_qs(parsed.query).items()}
+            token=self._session_token(); user=BOARD.web_session_user(token)
+            data=web_ui(BOARD,user=user,
+                        csrf=BOARD.web_csrf_token(token) if user else "",
+                        message=q.get("msg","")[:200])
+            self._html(200,data)
+        elif path=="/login":
+            if BOARD.web_session_user(self._session_token()):
+                self._web_redirect("/")
+            else:
+                self._html(200,login_ui(BOARD))
         elif path=="/health":
             self._j(200,{"ok":True,"version":BOARD.version})
         elif path in ("/.well-known/oauth-protected-resource",
@@ -1995,7 +2307,10 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Allow","POST"); self.end_headers()
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
-        raw=self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}"
+        length=int(self.headers.get("Content-Length",0) or 0)
+        if length>262144:
+            return self._j(413,{"error":"request body too large"})
+        raw=self.rfile.read(length) or b"{}"
         path=urlparse(self.path).path
         try:
             body=json.loads(raw)
@@ -2054,6 +2369,56 @@ class H(BaseHTTPRequestHandler):
                     body.get("code_verifier",""),body.get("resource","")))
             if path=="/oauth/revoke":
                 return self._j(200,BOARD.oauth_revoke_token(body.get("token","")))
+            if path=="/login/callback":
+                proof=body.get("proof") if isinstance(body.get("proof"),dict) else {
+                    k:body.get(k) for k in ("wordpress_user","mock","assertion")
+                    if k in body}
+                if isinstance(proof.get("mock"),str):
+                    proof["mock"]=proof["mock"].lower() in ("1","true","yes")
+                result=BOARD.web_login_complete(
+                    body.get("challenge") or body.get("request_id",""),
+                    body.get("csrf_token",""),proof)
+                return self._web_redirect(
+                    "/?msg=Angemeldet",
+                    cookie=self._session_cookie(result["session_token"]))
+            if path=="/logout":
+                self._require_web_user(body)
+                BOARD.web_logout(self._session_token())
+                return self._web_redirect(
+                    "/",cookie=self._session_cookie("",max_age=0))
+            if path=="/web/projects":
+                user=self._require_web_user(body)
+                pid=BOARD.web_create_project(
+                    user,body.get("name",""),body.get("goal",""))
+                return self._web_redirect(f"/?msg=Projekt+angelegt#project-{pid}")
+            if path=="/web/entries":
+                user=self._require_web_user(body)
+                pid=int(body.get("project_id") or 0)
+                BOARD.web_create_entry(
+                    user,pid,body.get("sheet","todo"),body.get("title",""),
+                    body.get("body",""),body.get("priority","normal"),
+                    body.get("gate",""))
+                return self._web_redirect(f"/?msg=Eintrag+erstellt#project-{pid}")
+            if path=="/web/entries/update":
+                user=self._require_web_user(body)
+                eid=int(body.get("entry_id") or 0)
+                entry=BOARD.web_update_entry(
+                    user,eid,
+                    {k:body.get(k,"") for k in
+                     ("title","body","priority","gate")},
+                    int(body.get("version") or 0),
+                    status=body.get("status") or None,
+                    reason=body.get("reason",""),
+                    evidence=body.get("evidence") or None)
+                return self._web_redirect(
+                    f"/?msg=Eintrag+gespeichert#project-{entry['project_id']}")
+            if path=="/web/chat":
+                user=self._require_web_user(body)
+                pid=int(body.get("project_id") or 0)
+                refs=[int(x) for x in str(body.get("entry_refs","")).split(",")
+                      if x.strip()]
+                BOARD.web_chat_post(user,pid,body.get("body",""),refs)
+                return self._web_redirect(f"/?msg=Chat+gepostet#project-{pid}")
         except PermissionError as e: return self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: return self._j(400,{"error":str(e)})
         if path!="/v1/mcp":

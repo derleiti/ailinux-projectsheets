@@ -5,7 +5,8 @@ brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
 (status/priority/gate/evidence, optimistic locking), atomic single
 active claim per entry, heartbeat expiry, append-only audit
 (DB triggers reject UPDATE/DELETE), secret-like content rejection,
-minimal read-only web UI, real MCP (JSON-RPC) over HTTP POST.
+web UI with WordPress-proof owner login + owner-only writes
+(project/entry/chat, session + CSRF), real MCP (JSON-RPC) over HTTP POST.
 
 Slice 2 adds task negotiation: first-responder claim stays the default
 for small, clear work. `board_open_negotiation` switches an entry to

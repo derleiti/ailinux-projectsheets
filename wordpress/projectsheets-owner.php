@@ -3,7 +3,7 @@
  * Plugin Name: AILinux ProjectSheets Owner Proof
  * Description: Issues short-lived signed WordPress-admin assertions for
  *              ProjectSheets consent. No password or cookie leaves WordPress.
- * Version: 1.1.0
+ * Version: 1.2.0
  *
  * Install as mu-plugin (mode 644! git-pull lands 640 and WordPress
  * uid 82 cannot read it). Requires in wp-config.php:
@@ -15,10 +15,90 @@ if (!defined('ABSPATH')) { exit; }
 add_filter('query_vars', function ($vars) {
     $vars[] = 'projectsheets_consent';
     $vars[] = 'projectsheets_csrf';
+    $vars[] = 'projectsheets_login';
     return $vars;
 });
 
 add_action('template_redirect', function () {
+    // Slice 11: web-UI owner login. Same signed admin proof, own
+    // purpose (projectsheets_web_login) bound to a one-time challenge;
+    // a consent assertion can never log in and vice versa.
+    $login_challenge = get_query_var('projectsheets_login');
+    if ($login_challenge) {
+        $login_challenge = sanitize_text_field(wp_unslash($login_challenge));
+        $login_csrf = sanitize_text_field(wp_unslash(
+            get_query_var('projectsheets_csrf')));
+        if (!is_user_logged_in()) {
+            $back = add_query_arg(
+                ['projectsheets_login' => $login_challenge,
+                 'projectsheets_csrf' => $login_csrf], home_url('/'));
+            wp_safe_redirect(wp_login_url($back));
+            exit;
+        }
+        if (!current_user_can('manage_options')) {
+            wp_die('Nur WordPress-Administratoren dürfen sich bei ProjectSheets anmelden.',
+                   'ProjectSheets Login', ['response' => 403]);
+        }
+        if (!defined('PROJECTSHEETS_WP_PROOF_SECRET') || !PROJECTSHEETS_WP_PROOF_SECRET) {
+            wp_die('ProjectSheets-Proof ist serverseitig nicht konfiguriert.',
+                   'ProjectSheets Login', ['response' => 503]);
+        }
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            check_admin_referer('projectsheets_login_' . $login_challenge);
+            $user = wp_get_current_user();
+            $now = time();
+            $payload = [
+                'iss' => home_url(),
+                'site' => home_url(),
+                'aud' => 'https://projectsheets.ailinux.me',
+                'purpose' => 'projectsheets_web_login',
+                'request_id' => $login_challenge,
+                'decision' => 'approve',
+                'sub' => $user->user_login,
+                'is_admin' => true,
+                'roles' => array_values((array) $user->roles),
+                'iat' => $now,
+                'exp' => $now + 300,
+                'nonce' => wp_generate_password(32, false, false),
+            ];
+            $body = rtrim(strtr(base64_encode(wp_json_encode($payload)), '+/', '-_'), '=');
+            $sig = hash_hmac('sha256', $body, PROJECTSHEETS_WP_PROOF_SECRET, true);
+            $assertion = $body . '.' . rtrim(strtr(base64_encode($sig), '+/', '-_'), '=');
+            header("Content-Security-Policy: default-src 'none'; form-action 'self' https:; frame-ancestors 'none'");
+            header('Cross-Origin-Opener-Policy: same-origin-allow-popups');
+            header('Referrer-Policy: no-referrer');
+            ?>
+<!doctype html><meta charset="utf-8"><title>ProjectSheets Login</title>
+<p>Anmeldung wird an ProjectSheets übermittelt …</p>
+<form id="ps" method="post"
+      action="https://projectsheets.ailinux.me/login/callback">
+<input type="hidden" name="challenge" value="<?php echo esc_attr($login_challenge); ?>">
+<input type="hidden" name="csrf_token" value="<?php echo esc_attr($login_csrf); ?>">
+<input type="hidden" name="assertion" value="<?php echo esc_attr($assertion); ?>">
+<button type="submit">Weiter</button>
+</form>
+<script>document.getElementById('ps').submit();</script>
+            <?php
+            exit;
+        }
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'");
+        header('Cross-Origin-Opener-Policy: same-origin-allow-popups');
+        header('Referrer-Policy: no-referrer');
+        ?>
+<!doctype html><meta charset="utf-8"><title>ProjectSheets Login</title>
+<h1>AILinux ProjectSheets — Login</h1>
+<p>Du bist als WordPress-Administrator angemeldet. Bestätige die
+Anmeldung an der ProjectSheets-Web-UI. Kein Passwort und kein Cookie
+wird an ProjectSheets gesendet, nur eine kurzlebige signierte
+Admin-Bestätigung für genau diese Anmeldung. Schreiben im Web darf
+nur der jeweilige Projekt-Owner.</p>
+<form method="post">
+<?php wp_nonce_field('projectsheets_login_' . $login_challenge); ?>
+<button type="submit">Bei ProjectSheets anmelden</button>
+</form>
+        <?php
+        exit;
+    }
     $request_id = get_query_var('projectsheets_consent');
     if (!$request_id) { return; }
     $request_id = sanitize_text_field(wp_unslash($request_id));

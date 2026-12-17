@@ -3,7 +3,7 @@
  * Plugin Name: AILinux ProjectSheets Owner Proof
  * Description: Issues short-lived signed WordPress-admin assertions for
  *              ProjectSheets consent. No password or cookie leaves WordPress.
- * Version: 1.0.0
+ * Version: 1.1.0
  *
  * Install as mu-plugin (mode 644! git-pull lands 640 and WordPress
  * uid 82 cannot read it). Requires in wp-config.php:
@@ -23,11 +23,27 @@ add_action('template_redirect', function () {
     if (!$request_id) { return; }
     $request_id = sanitize_text_field(wp_unslash($request_id));
     $csrf = sanitize_text_field(wp_unslash(get_query_var('projectsheets_csrf')));
+    // Slice 8: project selection chosen on the ProjectSheets consent
+    // page. It is shown here for the human decision and carried inside
+    // the signed assertion; ProjectSheets grants only these projects.
+    $raw_projects = $_GET['projectsheets_projects'] ?? ($_POST['projectsheets_projects'] ?? []);
+    if (!is_array($raw_projects)) { $raw_projects = [$raw_projects]; }
+    $project_ids = [];
+    foreach ($raw_projects as $pid) {
+        $pid = absint($pid);
+        if ($pid > 0) { $project_ids[] = $pid; }
+    }
+    $project_ids = array_values(array_unique($project_ids));
+    $new_project = sanitize_text_field(wp_unslash(
+        $_GET['projectsheets_new_project'] ?? ($_POST['projectsheets_new_project'] ?? '')));
+    if (strlen($new_project) > 120) { $new_project = substr($new_project, 0, 120); }
 
     if (!is_user_logged_in()) {
         $back = add_query_arg(
             ['projectsheets_consent' => $request_id,
-             'projectsheets_csrf' => $csrf], home_url('/'));
+             'projectsheets_csrf' => $csrf,
+             'projectsheets_projects' => $project_ids,
+             'projectsheets_new_project' => $new_project], home_url('/'));
         wp_safe_redirect(wp_login_url($back));
         exit;
     }
@@ -62,6 +78,8 @@ add_action('template_redirect', function () {
             'iat' => $now,
             'exp' => $now + 300,
             'nonce' => wp_generate_password(32, false, false),
+            'project_ids' => $project_ids,
+            'new_project_name' => $new_project,
         ];
         $body = rtrim(strtr(base64_encode(wp_json_encode($payload)), '+/', '-_'), '=');
         $sig = hash_hmac('sha256', $body, PROJECTSHEETS_WP_PROOF_SECRET, true);
@@ -99,8 +117,22 @@ Details (Client, Agent, Projekte, Rolle) stehen auf der
 ProjectSheets-Consent-Seite. Kein Passwort und kein Cookie wird an die
 KI oder an ProjectSheets gesendet, nur eine kurzlebige signierte
 Admin-Bestätigung für genau diese Anfrage.</p>
+<?php if ($project_ids || $new_project) : ?>
+<p><strong>Freigabe nur für:</strong>
+<?php echo $project_ids ? 'Projekt-ID(s) ' . esc_html(implode(', ', $project_ids)) : ''; ?>
+<?php echo $new_project ? ' neues Projekt „' . esc_html($new_project) . '“' : ''; ?>
+</p>
+<?php else : ?>
+<p><strong>Keine Projektauswahl übermittelt.</strong> Ohne Auswahl wird
+ProjectSheets keine Freigabe erteilen; gehe zurück zur Consent-Seite
+und wähle mindestens ein Projekt oder lege ein neues an.</p>
+<?php endif; ?>
 <form method="post">
 <?php wp_nonce_field('projectsheets_consent_' . $request_id); ?>
+<?php foreach ($project_ids as $pid) : ?>
+<input type="hidden" name="projectsheets_projects[]" value="<?php echo esc_attr($pid); ?>">
+<?php endforeach; ?>
+<input type="hidden" name="projectsheets_new_project" value="<?php echo esc_attr($new_project); ?>">
 <button name="decision" value="approve">Freigeben</button>
 <button name="decision" value="deny">Ablehnen</button>
 </form>

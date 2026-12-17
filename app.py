@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 7. Stdlib only.
+"""AILinux ProjectSheets Slice 8. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
@@ -29,6 +29,21 @@ BASE_URL = os.environ.get("PROJECTSHEETS_BASE_URL", "https://projectsheets.ailin
 RESOURCE_URL = BASE_URL + "/v1/mcp"
 ISSUER_URL = BASE_URL + "/oauth"
 OAUTH_SCOPE = "projectsheets"
+# Slice 8 scope decision: canonical scope is "projectsheets" (discovery
+# advertises it first); "mcp" is accepted as a documented alias because
+# generic MCP connect cards default to it. Stored scope is normalized
+# to the canonical value; unknown scopes are rejected.
+OAUTH_SCOPES_SUPPORTED = [OAUTH_SCOPE, "mcp"]
+MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+MCP_SERVER_INFO = {"name": "ailinux-projectsheets", "version": "0.8.0"}
+MCP_INSTRUCTIONS = (
+    "AILinux ProjectSheets: shared project board for humans and AIs. "
+    "Start with board_whoami, then board_project_brief for your project, "
+    "then board_ack_brief before writing. Sheets are truth, chat is "
+    "communication. Claim work before doing it (one active claim per "
+    "entry), mark done only with evidence, and never approve gates, "
+    "merges, releases, deploys, deletions or costs yourself: those need "
+    "the human owner. Follow-up prompts never approve anything.")
 
 STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
 STATUSES = {"offen","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
@@ -1170,19 +1185,33 @@ class Board:
                 "token_endpoint_auth_method":"none",
                 "grant_types":["authorization_code","refresh_token"],
                 "response_types":["code"]}
+    def oauth_client_redirect_valid(self, client_id, redirect_uri):
+        client=self.db.execute("SELECT redirect_uris FROM oauth_clients WHERE client_id=?",
+                               (client_id,)).fetchone()
+        return bool(client) and redirect_uri in json.loads(client[0])
     def oauth_create_request(self, client_id, redirect_uri, scope, resource,
                              code_challenge, code_challenge_method, state,
-                             agent, project_ids, role="agent"):
+                             agent=None, project_ids=None, role="agent"):
+        """Standard OAuth authorize parameters only. agent/project_ids are
+        optional non-standard hints: agent defaults to a normalized,
+        client-bound identity derived from client_name; project selection
+        happens on the consent page by the human (no silent grants)."""
         client=self.db.execute("SELECT * FROM oauth_clients WHERE client_id=?",(client_id,)).fetchone()
         if not client: raise PermissionError("unknown client_id")
         if redirect_uri not in json.loads(client["redirect_uris"]):
             raise PermissionError("redirect_uri not registered (exact match required)")
         if resource!=RESOURCE_URL: raise ValueError("resource must be "+RESOURCE_URL)
-        if OAUTH_SCOPE not in (scope or "").split(): raise ValueError("scope must include "+OAUTH_SCOPE)
+        scopes=(scope or "").split()
+        if not scopes or any(sc not in OAUTH_SCOPES_SUPPORTED for sc in scopes):
+            raise ValueError("scope must include "+OAUTH_SCOPE+" (alias mcp accepted)")
+        scope=OAUTH_SCOPE
         if code_challenge_method!="S256" or not code_challenge:
             raise ValueError("PKCE S256 code_challenge required")
         if role not in ("agent","lead","reviewer"): raise ValueError("unknown role")
-        if not agent.strip() or not project_ids: raise ValueError("agent and project_ids required")
+        if not (agent or "").strip():
+            slug=re.sub(r"[^a-z0-9]+","-",client["client_name"].lower()).strip("-") or "agent"
+            agent=f"{slug}-{client_id[-6:].lower()}"
+        project_ids=list(project_ids or [])
         for pid in project_ids:
             if not self.db.execute("SELECT 1 FROM projects WHERE id=?",(pid,)).fetchone():
                 raise ValueError(f"project {pid} not found")
@@ -1212,7 +1241,10 @@ class Board:
         for pid in json.loads(req["project_ids"]):
             row=self.db.execute("SELECT id,slug,name FROM projects WHERE id=?",(pid,)).fetchone()
             if row: projects.append(dict(row))
+        available=[dict(r) for r in self.db.execute(
+            "SELECT id,slug,name FROM projects ORDER BY id")]
         return {"request_id":request_id,"status":req["status"],
+                "available_projects":available,
                 "client":client[0] if client else req["client_id"],
                 "agent":req["agent"],"projects":projects,"role":req["role"],
                 "scope":req["scope"],"resource":req["resource"],
@@ -1272,9 +1304,19 @@ class Board:
                 self.db.rollback()
                 raise PermissionError("wordpress admin proof nonce replayed")
             self.db.commit()
+        selection_ids = payload.get("project_ids") or []
+        if not isinstance(selection_ids, list) or any(
+                not isinstance(x, int) or isinstance(x, bool)
+                for x in selection_ids):
+            raise PermissionError("wordpress admin proof rejected")
+        new_name = payload.get("new_project_name") or ""
+        if not isinstance(new_name, str) or len(new_name) > 120:
+            raise PermissionError("wordpress admin proof rejected")
         return {"human": str(payload["sub"]).strip(), "is_admin": True,
-                "source": "wordpress"}
-    def oauth_approve_with_proof(self, request_id, proof, approved=True):
+                "source": "wordpress", "project_ids": selection_ids,
+                "new_project_name": new_name.strip()}
+    def oauth_approve_with_proof(self, request_id, proof, approved=True,
+                                 project_ids=None, new_project_name=None):
         """Human consent via WordPress-admin-proof (OAUTH_LIVE.md).
         Real path: signed assertion from the mu-plugin. Injected verifier
         remains for tests/local dev. No verifier/secret = denied."""
@@ -1292,7 +1334,15 @@ class Board:
         self._audit(human,"oauth_wordpress_proof_verified",
                     detail=f"request={request_id} source={result.get('source','verifier')}")
         self.db.commit()
-        return self.oauth_approve(request_id,human,approved=approved)
+        # Signed selection (WordPress assertion) wins over form fields;
+        # form fields only apply to the injected test/local verifier.
+        if result.get("source") == "wordpress" and (
+                result.get("project_ids") or result.get("new_project_name")):
+            project_ids = result.get("project_ids")
+            new_project_name = result.get("new_project_name")
+        return self.oauth_approve(request_id,human,approved=approved,
+                                  project_ids=project_ids,
+                                  new_project_name=new_project_name)
     def consent_csrf_token(self, request_id):
         secret = self.wordpress_proof_secret or "projectsheets-local-dev"
         return hmac.new(secret.encode(), ("csrf:"+request_id).encode(),
@@ -1301,8 +1351,11 @@ class Board:
         if not token or not secrets.compare_digest(
                 self.consent_csrf_token(request_id), str(token)):
             raise PermissionError("consent CSRF token missing or invalid")
-    def oauth_approve(self, request_id, human, approved=True):
-        """Human side only: call after AILinux login + explicit consent."""
+    def oauth_approve(self, request_id, human, approved=True,
+                      project_ids=None, new_project_name=None):
+        """Human side only: call after AILinux login + explicit consent.
+        Grants are created only here, for exactly the projects the human
+        selected in consent (existing ids and/or one new project)."""
         req=self.db.execute("SELECT * FROM oauth_requests WHERE request_id=?",(request_id,)).fetchone()
         if not req: raise KeyError("authorization request not found")
         if req["status"]!="pending_human_consent": raise PermissionError("request already decided")
@@ -1313,16 +1366,51 @@ class Board:
                 self._audit(human,"oauth_consent_denied",detail=req["agent"]); self.db.commit()
                 return {"status":"denied","redirect_uri":req["redirect_uri"],"state":req["state"],
                         "error":"access_denied"}
+            requested=json.loads(req["project_ids"] or "[]")
+            selected=list(project_ids) if project_ids is not None else list(requested)
+            # A selection may narrow a pre-bound request, never widen it.
+            if requested and not set(selected) <= set(requested):
+                raise PermissionError("project selection exceeds authorization request")
+            selected=sorted(set(selected))
+            for pid in selected:
+                if not self.db.execute("SELECT 1 FROM projects WHERE id=?",(pid,)).fetchone():
+                    raise ValueError(f"project {pid} not found")
+            new_name=(new_project_name or "").strip()
+            if new_name:
+                self._check_secret(new_name)
+                if len(new_name)>120: raise ValueError("new project name too long")
+            if not selected and not new_name:
+                # No selection = no approval; request stays pending so the
+                # human can choose projects and decide again.
+                raise PermissionError(
+                    "no project selected: consent requires choosing at "
+                    "least one existing project or naming a new one")
+            if new_name:
+                slug=re.sub(r"[^a-z0-9]+","-",new_name.lower()).strip("-") or "projekt"
+                base=slug; n=2
+                while self.db.execute("SELECT 1 FROM projects WHERE slug=?",(slug,)).fetchone():
+                    slug=f"{base}-{n}"; n+=1
+                cur=self.db.execute(
+                    "INSERT INTO projects(slug,name,goal,owner,created_at) VALUES(?,?,?,?,?)",
+                    (slug,new_name,"",human,time.time()))
+                new_pid=cur.lastrowid
+                for sheet in STANDARD_SHEETS:
+                    self.db.execute("INSERT INTO sheets VALUES(?,?)",(new_pid,sheet))
+                self.db.execute("INSERT INTO grants VALUES(?,?,?)",(human,new_pid,"owner"))
+                self._audit(human,"project_create",new_pid,detail=slug+" (consent)")
+                selected.append(new_pid)
             code=secrets.token_urlsafe(32)
-            self.db.execute("UPDATE oauth_requests SET status='approved' WHERE request_id=?",(request_id,))
+            self.db.execute("UPDATE oauth_requests SET status='approved',project_ids=? WHERE request_id=?",
+                            (json.dumps(selected),request_id))
             self.db.execute("INSERT INTO oauth_codes VALUES(?,?,?,?,?,?,?,?,?,?,0)",
                 (hashlib.sha256(code.encode()).hexdigest(),request_id,req["client_id"],
-                 req["redirect_uri"],req["resource"],req["agent"],req["project_ids"],
+                 req["redirect_uri"],req["resource"],req["agent"],json.dumps(selected),
                  req["role"],req["scope"],time.time()+300))
             self._audit(human,"oauth_consent_approved",
-                        detail=f"agent={req['agent']} projects={req['project_ids']} role={req['role']}")
-            self.db.commit()
-        return {"status":"approved","code":code,"redirect_uri":req["redirect_uri"],"state":req["state"]}
+                        detail=f"agent={req['agent']} projects={selected} role={req['role']}")
+            self._bump(); self.db.commit()
+        return {"status":"approved","code":code,"redirect_uri":req["redirect_uri"],
+                "state":req["state"],"project_ids":selected}
     def oauth_exchange_code(self, code, client_id, redirect_uri, code_verifier, resource):
         row=self.db.execute("SELECT * FROM oauth_codes WHERE code_hash=?",
                             (hashlib.sha256((code or "").encode()).hexdigest(),)).fetchone()
@@ -1455,65 +1543,188 @@ BOARD = Board(os.environ.get("PROJECTSHEETS_DB", ":memory:"),
               wordpress_proof_verifier=_wp_verifier,
               wordpress_proof_secret=os.environ.get(
                   "PROJECTSHEETS_WP_PROOF_SECRET") or None)
-TOOLS = {
- "board_whoami": lambda a,x: BOARD.overview(a),
- "board_overview": lambda a,x: BOARD.overview(a),
- "board_project_brief": lambda a,x: BOARD.brief(a,x["project_id"]),
- "board_ack_brief": lambda a,x: BOARD.ack(a,x["project_id"]),
- "board_create_entry": lambda a,x: {"entry_id":BOARD.create_entry(a,x["project_id"],x["sheet"],x["title"],x.get("body",""),x.get("priority","normal"),x.get("gate",""))},
- "board_list_entries": lambda a,x: BOARD.list_entries(a,x["project_id"],x.get("sheet"),x.get("status"),x.get("limit",100)),
- "board_get_entry": lambda a,x: BOARD.get_entry(a,x["entry_id"]),
- "board_update_entry": lambda a,x: BOARD.update_entry(a,x["entry_id"],x["fields"],x["version"]),
- "board_add_evidence": lambda a,x: BOARD.add_evidence(a,x["entry_id"],x["evidence"]),
- "board_set_status": lambda a,x: BOARD.set_status(a,x["entry_id"],x["status"],x.get("reason","")),
- "board_claim": lambda a,x: {"claim_id":BOARD.claim(a,x["entry_id"])},
- "board_heartbeat": lambda a,x: BOARD.heartbeat(a,x["claim_id"],x.get("note","")),
- "board_release_claim": lambda a,x: BOARD.release_claim(a,x["claim_id"],x.get("reason","")),
- "board_audit": lambda a,x: BOARD.audit_list(a,x["project_id"],x.get("limit",100)),
- "board_open_negotiation": lambda a,x: {"negotiation_id":BOARD.open_negotiation(
-     a,x["entry_id"],x.get("window_seconds",NEGOTIATION_WINDOW),x.get("decision_rule","lead"))},
- "board_bid": lambda a,x: {"bid_id":BOARD.bid(a,x["entry_id"],x["rationale"],x["estimate"],x["confidence"])},
- "board_list_bids": lambda a,x: BOARD.list_bids(a,x["entry_id"]),
- "board_negotiation_status": lambda a,x: BOARD.negotiation_status(a,x["entry_id"]),
- "board_close_negotiation": lambda a,x: BOARD.close_negotiation(
-     a,x["entry_id"],x.get("winner"),x.get("reason","")),
- "board_chat_post": lambda a,x: {"message_id":BOARD.chat_post(
-     a,x["project_id"],x["body"],x.get("entry_refs"))},
- "board_chat_list": lambda a,x: BOARD.chat_list(
-     a,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
- "board_chat_read": lambda a,x: BOARD.chat_list(
-     a,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
- "board_chat_search": lambda a,x: BOARD.chat_search(
-     a,x["project_id"],x["query"],x.get("limit",CHAT_DEFAULT_LIMIT)),
- "board_followup_store": lambda a,x: {"followup_id":BOARD.followup_store(
-     a,x["project_id"],x["target"],x["prompt"],x.get("reason",""),x.get("title",""),
-     x.get("parent_id"),x.get("entry_ref"),x.get("expires_at"))},
- "board_followup_list": lambda a,x: BOARD.followup_list(
-     a,x["project_id"],x.get("status"),x.get("target"),x.get("limit",100)),
- "board_followup_get": lambda a,x: BOARD.followup_get(a,x["followup_id"]),
- "board_followup_approve": lambda a,x: BOARD.followup_approve(a,x["followup_id"]),
- "board_followup_complete": lambda a,x: BOARD.followup_complete(
-     a,x["followup_id"],x["evidence"]),
- "board_followup_discard": lambda a,x: BOARD.followup_discard(
-     a,x["followup_id"],x.get("reason","")),
- "board_budget_status": lambda a,x: BOARD.budget_status(
-     a,x.get("project_id"),x.get("agent")),
- "board_budget_set": lambda a,x: BOARD.budget_set(
-     a,x["project_id"],x["agent"],x["class"],x["daily_limit"],x.get("per_minute")),
- "board_auto_reprompt_status": lambda a,x: BOARD.auto_reprompt_status(
-     a,x["project_id"]),
- "board_auto_reprompt_set": lambda a,x: BOARD.auto_reprompt_set(
-     a,x["project_id"],x["enabled"],x.get("cooldown_seconds")),
- "board_auto_reprompt_pause_agent": lambda a,x: BOARD.auto_reprompt_pause_agent(
-     a,x["project_id"],x["agent"],x.get("paused",True)),
- "board_auto_reprompt_run": lambda a,x: BOARD.auto_reprompt_run(
-     a,x["project_id"],x.get("limit",AUTO_REPROMPT_DEFAULT_LIMIT)),
- "board_scheduler_status": lambda a,x: BOARD.scheduler_status(),
+def tool_dispatch(board, agent, name, x):
+    """Single dispatch for legacy {tool,arguments} and MCP tools/call.
+    Grants, budgets, rate limits and gate rules live in Board methods."""
+    x = x or {}
+    if not isinstance(x, dict):
+        raise ValueError("arguments must be an object")
+    table = {
+     "board_whoami": lambda: board.overview(agent),
+     "board_overview": lambda: board.overview(agent),
+     "board_project_brief": lambda: board.brief(agent,x["project_id"]),
+     "board_ack_brief": lambda: board.ack(agent,x["project_id"]),
+     "board_create_entry": lambda: {"entry_id":board.create_entry(agent,x["project_id"],x["sheet"],x["title"],x.get("body",""),x.get("priority","normal"),x.get("gate",""))},
+     "board_list_entries": lambda: board.list_entries(agent,x["project_id"],x.get("sheet"),x.get("status"),x.get("limit",100)),
+     "board_get_entry": lambda: board.get_entry(agent,x["entry_id"]),
+     "board_update_entry": lambda: board.update_entry(agent,x["entry_id"],x["fields"],x["version"]),
+     "board_add_evidence": lambda: board.add_evidence(agent,x["entry_id"],x["evidence"]),
+     "board_set_status": lambda: board.set_status(agent,x["entry_id"],x["status"],x.get("reason","")),
+     "board_claim": lambda: {"claim_id":board.claim(agent,x["entry_id"])},
+     "board_heartbeat": lambda: board.heartbeat(agent,x["claim_id"],x.get("note","")),
+     "board_release_claim": lambda: board.release_claim(agent,x["claim_id"],x.get("reason","")),
+     "board_audit": lambda: board.audit_list(agent,x["project_id"],x.get("limit",100)),
+     "board_open_negotiation": lambda: {"negotiation_id":board.open_negotiation(
+         agent,x["entry_id"],x.get("window_seconds",NEGOTIATION_WINDOW),x.get("decision_rule","lead"))},
+     "board_bid": lambda: {"bid_id":board.bid(agent,x["entry_id"],x["rationale"],x["estimate"],x["confidence"])},
+     "board_list_bids": lambda: board.list_bids(agent,x["entry_id"]),
+     "board_negotiation_status": lambda: board.negotiation_status(agent,x["entry_id"]),
+     "board_close_negotiation": lambda: board.close_negotiation(
+         agent,x["entry_id"],x.get("winner"),x.get("reason","")),
+     "board_chat_post": lambda: {"message_id":board.chat_post(
+         agent,x["project_id"],x["body"],x.get("entry_refs"))},
+     "board_chat_list": lambda: board.chat_list(
+         agent,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
+     "board_chat_read": lambda: board.chat_list(
+         agent,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
+     "board_chat_search": lambda: board.chat_search(
+         agent,x["project_id"],x["query"],x.get("limit",CHAT_DEFAULT_LIMIT)),
+     "board_followup_store": lambda: {"followup_id":board.followup_store(
+         agent,x["project_id"],x["target"],x["prompt"],x.get("reason",""),x.get("title",""),
+         x.get("parent_id"),x.get("entry_ref"),x.get("expires_at"))},
+     "board_followup_list": lambda: board.followup_list(
+         agent,x["project_id"],x.get("status"),x.get("target"),x.get("limit",100)),
+     "board_followup_get": lambda: board.followup_get(agent,x["followup_id"]),
+     "board_followup_approve": lambda: board.followup_approve(agent,x["followup_id"]),
+     "board_followup_complete": lambda: board.followup_complete(
+         agent,x["followup_id"],x["evidence"]),
+     "board_followup_discard": lambda: board.followup_discard(
+         agent,x["followup_id"],x.get("reason","")),
+     "board_budget_status": lambda: board.budget_status(
+         agent,x.get("project_id"),x.get("agent")),
+     "board_budget_set": lambda: board.budget_set(
+         agent,x["project_id"],x["agent"],x["class"],x["daily_limit"],x.get("per_minute")),
+     "board_auto_reprompt_status": lambda: board.auto_reprompt_status(
+         agent,x["project_id"]),
+     "board_auto_reprompt_set": lambda: board.auto_reprompt_set(
+         agent,x["project_id"],x["enabled"],x.get("cooldown_seconds")),
+     "board_auto_reprompt_pause_agent": lambda: board.auto_reprompt_pause_agent(
+         agent,x["project_id"],x["agent"],x.get("paused",True)),
+     "board_auto_reprompt_run": lambda: board.auto_reprompt_run(
+         agent,x["project_id"],x.get("limit",AUTO_REPROMPT_DEFAULT_LIMIT)),
+     "board_scheduler_status": lambda: board.scheduler_status(),
+    }
+    fn = table.get(name)
+    if fn is None:
+        raise KeyError(f"unknown tool {name}")
+    return fn()
+
+_I={"type":"integer"}; _S={"type":"string"}; _B={"type":"boolean"}
+_N={"type":"number"}; _O={"type":"object"}; _A={"type":"array","items":{"type":"integer"}}
+# name -> (description, properties, required). Honest schemas for tools/list.
+TOOL_SPECS = {
+ "board_whoami": ("Who am I: agent identity, granted projects, my claims, budget.", {}, []),
+ "board_overview": ("Overview of granted projects, my claims and budget.", {}, []),
+ "board_project_brief": ("Project brief: sheets, entry counts, open gates, chat/followup state, budget. Read before writing.", {"project_id":_I}, ["project_id"]),
+ "board_ack_brief": ("Acknowledge the project brief; required before write tools.", {"project_id":_I}, ["project_id"]),
+ "board_create_entry": ("Create a sheet entry (status/priority/gate).", {"project_id":_I,"sheet":_S,"title":_S,"body":_S,"priority":_S,"gate":_S}, ["project_id","sheet","title"]),
+ "board_list_entries": ("List sheet entries, optionally filtered by sheet/status.", {"project_id":_I,"sheet":_S,"status":_S,"limit":_I}, ["project_id"]),
+ "board_get_entry": ("Get one entry incl. claim and referencing chat messages.", {"entry_id":_I}, ["entry_id"]),
+ "board_update_entry": ("Update entry fields with optimistic locking (version).", {"entry_id":_I,"fields":_O,"version":_I}, ["entry_id","fields","version"]),
+ "board_add_evidence": ("Attach evidence text to an entry (required to mark done).", {"entry_id":_I,"evidence":_S}, ["entry_id","evidence"]),
+ "board_set_status": ("Set entry status; done needs evidence, gate entries only owner closes, discarded needs reason.", {"entry_id":_I,"status":_S,"reason":_S}, ["entry_id","status"]),
+ "board_claim": ("Claim an entry (exactly one active claim, first responder).", {"entry_id":_I}, ["entry_id"]),
+ "board_heartbeat": ("Extend my claim heartbeat.", {"claim_id":_I,"note":_S}, ["claim_id"]),
+ "board_release_claim": ("Release my claim.", {"claim_id":_I,"reason":_S}, ["claim_id"]),
+ "board_audit": ("Append-only audit log of a project.", {"project_id":_I,"limit":_I}, ["project_id"]),
+ "board_open_negotiation": ("Open bid negotiation for an entry instead of first-responder claim.", {"entry_id":_I,"window_seconds":_I,"decision_rule":_S}, ["entry_id"]),
+ "board_bid": ("Bid on a negotiation with rationale, estimate, confidence 0-1.", {"entry_id":_I,"rationale":_S,"estimate":_S,"confidence":_N}, ["entry_id","rationale","estimate","confidence"]),
+ "board_list_bids": ("List bids for an entry negotiation.", {"entry_id":_I}, ["entry_id"]),
+ "board_negotiation_status": ("Negotiation status for an entry.", {"entry_id":_I}, ["entry_id"]),
+ "board_close_negotiation": ("Close negotiation and award the winner (owner/lead or rule).", {"entry_id":_I,"winner":_S,"reason":_S}, ["entry_id"]),
+ "board_chat_post": ("Post to the durable per-project group chat (max 4000 chars, optional entry_refs).", {"project_id":_I,"body":_S,"entry_refs":_A}, ["project_id","body"]),
+ "board_chat_list": ("List group chat messages chronologically (since_id/before_id pagination).", {"project_id":_I,"limit":_I,"since_id":_I,"before_id":_I}, ["project_id"]),
+ "board_chat_read": ("Read group chat messages (alias of board_chat_list).", {"project_id":_I,"limit":_I,"since_id":_I,"before_id":_I}, ["project_id"]),
+ "board_chat_search": ("Search group chat by body/author.", {"project_id":_I,"query":_S,"limit":_I}, ["project_id","query"]),
+ "board_followup_store": ("Store a follow-up prompt draft for an agent or team (needs reason; never approves gates).", {"project_id":_I,"target":_S,"prompt":_S,"reason":_S,"title":_S,"parent_id":_I,"entry_ref":_I,"expires_at":_N}, ["project_id","target","prompt"]),
+ "board_followup_list": ("List follow-up prompts, optionally by status/target.", {"project_id":_I,"status":_S,"target":_S,"limit":_I}, ["project_id"]),
+ "board_followup_get": ("Get one follow-up prompt.", {"followup_id":_I}, ["followup_id"]),
+ "board_followup_approve": ("Approve a follow-up draft (owner/lead, no self-approval).", {"followup_id":_I}, ["followup_id"]),
+ "board_followup_complete": ("Complete a follow-up with evidence (target agent or owner/lead).", {"followup_id":_I,"evidence":_S}, ["followup_id","evidence"]),
+ "board_followup_discard": ("Discard a follow-up with reason.", {"followup_id":_I,"reason":_S}, ["followup_id"]),
+ "board_budget_status": ("Budget/rate-limit status (write/chat/followup/auto_reprompt).", {"project_id":_I,"agent":_S}, []),
+ "board_budget_set": ("Set budget limits for an agent (owner only; 0 blocks the class).", {"project_id":_I,"agent":_S,"class":_S,"daily_limit":_I,"per_minute":_I}, ["project_id","agent","class","daily_limit"]),
+ "board_auto_reprompt_status": ("Auto-reprompt status: enabled, cooldown, paused agents, pending/delivered.", {"project_id":_I}, ["project_id"]),
+ "board_auto_reprompt_set": ("Enable/disable auto-reprompt for a project (owner only, kill-switch).", {"project_id":_I,"enabled":_B,"cooldown_seconds":_I}, ["project_id","enabled"]),
+ "board_auto_reprompt_pause_agent": ("Pause/resume auto-reprompt delivery to an agent (owner only).", {"project_id":_I,"agent":_S,"paused":_B}, ["project_id","agent"]),
+ "board_auto_reprompt_run": ("Deliver pending approved follow-ups now (owner/lead).", {"project_id":_I,"limit":_I}, ["project_id"]),
+ "board_scheduler_status": ("Scheduler status: ticks, last tick, next retry.", {}, []),
 }
+
+def mcp_tools_list():
+    return [{"name":name,"description":desc,
+             "inputSchema":{"type":"object","properties":props,
+                            "required":req,"additionalProperties":False}}
+            for name,(desc,props,req) in TOOL_SPECS.items()]
+
+def _rpc_result(rid, result):
+    return {"jsonrpc":"2.0","id":rid,"result":result}
+def _rpc_error(rid, code, message):
+    return {"jsonrpc":"2.0","id":rid,"error":{"code":code,"message":message}}
+
+def mcp_handle(board, agent, payload):
+    """Streamable-HTTP MCP JSON-RPC 2.0. Returns (http_status, body|None).
+    Auth is enforced by the HTTP layer before this is called."""
+    if isinstance(payload, list):  # JSON-RPC batch (older clients)
+        if not payload:
+            return 200, _rpc_error(None,-32600,"invalid request: empty batch")
+        out=[]
+        for item in payload:
+            _, resp = mcp_handle(board, agent, item)
+            if resp is not None: out.append(resp)
+        return (202, None) if not out else (200, out)
+    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" \
+            or not isinstance(payload.get("method"), str):
+        rid = payload.get("id") if isinstance(payload, dict) else None
+        return 200, _rpc_error(rid,-32600,"invalid request")
+    method = payload["method"]; rid = payload.get("id")
+    params = payload.get("params") or {}
+    if not isinstance(params, dict):
+        return 200, _rpc_error(rid,-32602,"params must be an object")
+    if method.startswith("notifications/"):
+        return 202, None
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = requested if requested in MCP_PROTOCOL_VERSIONS \
+            else MCP_PROTOCOL_VERSIONS[0]
+        return 200, _rpc_result(rid, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": MCP_SERVER_INFO,
+            "instructions": MCP_INSTRUCTIONS})
+    if method == "ping":
+        return 200, _rpc_result(rid, {})
+    if method == "tools/list":
+        return 200, _rpc_result(rid, {"tools": mcp_tools_list()})
+    if method == "tools/call":
+        name = params.get("name"); arguments = params.get("arguments") or {}
+        if name not in TOOL_SPECS:
+            return 200, _rpc_error(rid,-32602,f"unknown tool {name}")
+        try:
+            result = tool_dispatch(board, agent, name, arguments)
+        except BudgetExceeded as e:
+            result = {"error": str(e), "retry_after": e.retry_after}
+            return 200, _rpc_result(rid, {
+                "content":[{"type":"text","text":json.dumps(result)}],
+                "structuredContent":result,"isError":True})
+        except (PermissionError, ValueError, KeyError) as e:
+            msg = str(e).strip("'") or type(e).__name__
+            return 200, _rpc_result(rid, {
+                "content":[{"type":"text","text":msg}],
+                "structuredContent":{"error":msg},"isError":True})
+        structured = result if isinstance(result, dict) else {"result": result}
+        return 200, _rpc_result(rid, {
+            "content":[{"type":"text","text":json.dumps(result)}],
+            "structuredContent":structured,"isError":False})
+    return 200, _rpc_error(rid,-32601,f"method not found: {method}")
+
+# Legacy {tool,arguments} dispatch table (documented, tested, same rules).
+TOOLS = {name: (lambda a, x, _n=name: tool_dispatch(BOARD, a, _n, x))
+         for name in TOOL_SPECS}
 
 def protected_resource_metadata():
     return {"resource":RESOURCE_URL,"authorization_servers":[ISSUER_URL],
-            "scopes_supported":[OAUTH_SCOPE],"bearer_methods_supported":["header"]}
+            "scopes_supported":OAUTH_SCOPES_SUPPORTED,"bearer_methods_supported":["header"]}
 
 def authorization_server_metadata():
     return {"issuer":ISSUER_URL,
@@ -1525,35 +1736,54 @@ def authorization_server_metadata():
             "grant_types_supported":["authorization_code","refresh_token"],
             "code_challenge_methods_supported":["S256"],
             "token_endpoint_auth_methods_supported":["none"],
-            "scopes_supported":[OAUTH_SCOPE]}
+            "scopes_supported":OAUTH_SCOPES_SUPPORTED}
 
 def consent_ui(board, request_id):
-    """Human consent page. No password form ever: login happens on
-    ailinux.me (WordPress), the mu-plugin returns a signed, request-bound
-    assertion. Buttons here stay disabled; decision happens after WP login."""
+    """Human consent page. No password form ever: Markus selects the
+    projects here, login + decision happen on ailinux.me (WordPress),
+    the mu-plugin returns a signed, request-bound assertion that also
+    carries the selection. Without a selection there is no approval."""
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
         return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Consent</title>"
                 f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
-    projects=", ".join(f"{html.escape(pr['name'])} ({html.escape(pr['slug'])})"
-                       for pr in d["projects"]) or "-"
+    preselected={pr["id"] for pr in d["projects"]}
     csrf=board.consent_csrf_token(request_id)
-    wp_login=(board.wordpress_site_url+"/?"+urlencode(
-        {"projectsheets_consent":request_id,"projectsheets_csrf":csrf}))
     active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
-    login=(f'<p><a href="{html.escape(wp_login)}">Mit AILinux-Konto anmelden '
-           f'und entscheiden</a></p>' if active else
-           '<p>Live-Proof ist noch nicht konfiguriert: Freigabe ist deaktiviert (Gate).</p>')
+    boxes="".join(
+        f'<label><input type="checkbox" name="projectsheets_projects" '
+        f'value="{pr["id"]}"{" checked" if pr["id"] in preselected else ""}> '
+        f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
+        for pr in d["available_projects"]) or "<p>Noch keine Projekte vorhanden.</p>"
+    if active:
+        form=f"""<form method="get" action="{html.escape(board.wordpress_site_url)}/?projectsheets_consent={html.escape(d['request_id'])}">
+<input type="hidden" name="projectsheets_consent" value="{html.escape(d['request_id'])}">
+<input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
+<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
+<fieldset><legend>Projekte für diese KI (mindestens eins wählen
+oder ein neues anlegen — ohne Auswahl keine Freigabe)</legend>
+{boxes}
+<label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
+maxlength="120" placeholder="Projektname"></label>
+</fieldset>
+<button type="submit">Mit AILinux-Konto anmelden und entscheiden</button>
+</form>"""
+    else:
+        form=('<p>Live-Proof ist noch nicht konfiguriert oder die Anfrage ist '
+              'abgelaufen/entschieden: Freigabe ist deaktiviert (Gate).</p>'
+              f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+              '<button disabled>Freigeben</button>'
+              '<button disabled>Ablehnen</button>')
     return f"""<!doctype html><meta charset=utf-8>
 <title>ProjectSheets Consent</title>
 <h1>AILinux ProjectSheets — Consent</h1>
 <p>Eine KI möchte sich verbinden. Prüfe genau, was du freigibst.
-Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.</p>
+Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.
+Grants entstehen erst mit deiner Entscheidung, nur für die gewählten Projekte.</p>
 <ul>
 <li>Client: {html.escape(d['client'])}</li>
 <li>Agent: {html.escape(d['agent'])}</li>
-<li>Projekte: {projects}</li>
 <li>Rolle: {html.escape(d['role'])}</li>
 <li>Scope: {html.escape(d['scope'])}</li>
 <li>Resource: {html.escape(d['resource'])}</li>
@@ -1561,19 +1791,13 @@ Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.</p>
 </ul>
 <p>Login und Bestätigung laufen über dein AILinux-Konto (WordPress-Admin-Proof,
 serverseitig geprüft). Hier gibt es kein Passwortfeld und die KI sieht nie
-ein Passwort. {'Proof-Verifier ist konfiguriert.' if d['proof_configured'] else 'Live-Proof ist noch nicht konfiguriert: Freigabe ist deaktiviert (Gate).'}</p>
-{login}
-<form method="post" action="/oauth/consent/decide">
-<input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
-<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
-<button name="approved" value="true" disabled>Freigeben</button>
-<button name="approved" value="false" disabled>Ablehnen</button>
-</form>""".encode()
+ein Passwort.</p>
+{form}""".encode()
 
 def web_ui(board):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 7, read-only Web-UI. Schreiben via MCP-Tools. "
+         "<h1>AILinux ProjectSheets</h1><p>Slice 8, read-only Web-UI. Schreiben via MCP-Tools. "
          "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
          "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>"]
     for p in projects:
@@ -1644,6 +1868,10 @@ def web_ui(board):
         out.append("</ul>")
     return "".join(out).encode()
 
+def _append_query(url, params):
+    sep="&" if "?" in url else "?"
+    return url+sep+urlencode(params)
+
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed=urlparse(self.path); path=parsed.path
@@ -1666,21 +1894,43 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Type","text/html; charset=utf-8")
             self._oauth_headers(); self.end_headers(); self.wfile.write(data)
         elif path=="/oauth/authorize":
-            q={k:v[0] for k,v in parse_qs(parsed.query).items()}
+            raw_q=parse_qs(parsed.query)
+            q={k:v[0] for k,v in raw_q.items()}
+            # TriForce PR #212 lesson: identical duplicate resource/scope
+            # tolerated, differing duplicates rejected.
+            dup_error=None
+            for key in ("resource","scope"):
+                if len(set(raw_q.get(key,[])))>1:
+                    dup_error=f"duplicate {key} parameter with differing values"
             try:
+                if dup_error: raise ValueError(dup_error)
+                if q.get("response_type") not in (None,"","code"):
+                    raise ValueError("response_type must be code")
                 project_ids=[int(x) for x in q.get("project_ids","").split(",") if x]
                 result=BOARD.oauth_create_request(
                     q.get("client_id",""),q.get("redirect_uri",""),q.get("scope",""),
                     q.get("resource",""),q.get("code_challenge",""),
                     q.get("code_challenge_method",""),q.get("state",""),
-                    q.get("agent",""),project_ids,q.get("role","agent"))
-                # Consent boundary: this probe never renders a password form
-                # and never approves. The human logs in via AILinux account
-                # on the production side and confirms there.
-                self._j(200,{**result,"next":"human_login_and_consent_required",
-                             "password_form":False})
-            except PermissionError as e: self._j(403,{"error":str(e)})
-            except (ValueError,KeyError) as e: self._j(400,{"error":str(e)})
+                    q.get("agent") or None,project_ids or None,"agent")
+                # Standard browser flow: 302 to the human consent page.
+                # No password form, no approval here.
+                self._redirect(result["consent_url"])
+            except (PermissionError,ValueError,KeyError) as e:
+                # OAuth error redirect only to a registered redirect_uri.
+                if BOARD.oauth_client_redirect_valid(
+                        q.get("client_id",""),q.get("redirect_uri","")):
+                    params={"error":"invalid_request",
+                            "error_description":str(e)}
+                    if q.get("state"): params["state"]=q["state"]
+                    self._redirect(_append_query(q["redirect_uri"],params))
+                else:
+                    code=403 if isinstance(e,PermissionError) else 400
+                    self._j(code,{"error":"invalid_request",
+                                  "error_description":str(e)})
+        elif path=="/v1/mcp":
+            # Streamable HTTP without server-initiated SSE: GET/DELETE 405.
+            self.send_response(405)
+            self.send_header("Allow","POST"); self.end_headers()
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         raw=self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}"
@@ -1688,7 +1938,11 @@ class H(BaseHTTPRequestHandler):
         try:
             body=json.loads(raw)
         except json.JSONDecodeError:
-            body={k:v[0] for k,v in parse_qs(raw.decode()).items()}
+            form=parse_qs(raw.decode())
+            body={k:(v if k in ("project_ids","projectsheets_projects") and len(v)>1
+                     else v[0]) for k,v in form.items()}
+            if "project_ids" not in body and "projectsheets_projects" in body:
+                body["project_ids"]=body["projectsheets_projects"]
         try:
             if path=="/oauth/register":
                 return self._j(201,BOARD.oauth_register_client(
@@ -1704,8 +1958,25 @@ class H(BaseHTTPRequestHandler):
                 approved=body.get("approved")
                 if isinstance(approved,str):
                     approved=approved.lower() in ("1","true","yes")
-                return self._j(200,BOARD.oauth_approve_with_proof(
-                    body.get("request_id",""),proof,approved=bool(approved)))
+                sel=body.get("project_ids")
+                if isinstance(sel,str):
+                    sel=[int(x) for x in sel.split(",") if x.strip()]
+                elif isinstance(sel,list):
+                    sel=[int(x) for x in sel]
+                else:
+                    sel=None
+                result=BOARD.oauth_approve_with_proof(
+                    body.get("request_id",""),proof,approved=bool(approved),
+                    project_ids=sel,
+                    new_project_name=body.get("new_project_name") or None)
+                # Browser flow: 302 back to the client callback. The code
+                # travels only in the redirect, never in a response body.
+                if result["status"]=="approved":
+                    params={"code":result["code"]}
+                else:
+                    params={"error":result.get("error","access_denied")}
+                if result.get("state"): params["state"]=result["state"]
+                return self._redirect(_append_query(result["redirect_uri"],params))
             if path=="/oauth/token":
                 if body.get("grant_type")=="refresh_token":
                     return self._j(200,BOARD.oauth_refresh_token(
@@ -1720,6 +1991,8 @@ class H(BaseHTTPRequestHandler):
                 return self._j(200,BOARD.oauth_revoke_token(body.get("token","")))
         except PermissionError as e: return self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: return self._j(400,{"error":str(e)})
+        if path!="/v1/mcp":
+            return self._j(404,{"error":"not found"})
         token=self.headers.get("Authorization","").removeprefix("Bearer ")
         agent=BOARD.agent_for(token)
         if not agent:
@@ -1730,9 +2003,18 @@ class H(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate",
                 f'Bearer resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource/v1/mcp", scope="{OAUTH_SCOPE}"')
             self.end_headers(); self.wfile.write(data); return
-        fn=TOOLS.get(body.get("tool"))
-        if not fn: return self._j(404,{"error":"unknown tool"})
-        try: self._j(200,{"result":fn(agent,body.get("arguments",{}))})
+        if isinstance(body,dict) and body.get("jsonrpc")=="2.0" or isinstance(body,list):
+            status,resp=mcp_handle(BOARD,agent,body)
+            if resp is None:
+                self.send_response(status); self.end_headers(); return
+            return self._j(status,resp)
+        # Legacy {tool,arguments} path: documented and tested, same
+        # grants/budgets/gate rules via tool_dispatch.
+        if not isinstance(body,dict) or body.get("tool") not in TOOL_SPECS:
+            return self._j(404,{"error":"unknown tool"})
+        try:
+            self._j(200,{"result":tool_dispatch(
+                BOARD,agent,body["tool"],body.get("arguments",{}))})
         except BudgetExceeded as e:
             data=json.dumps({"error":str(e),"retry_after":e.retry_after}).encode()
             self.send_response(429)
@@ -1741,6 +2023,10 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
         except PermissionError as e: self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: self._j(400,{"error":str(e)})
+    def _redirect(self,url):
+        self.send_response(302)
+        self.send_header("Location",url)
+        self._oauth_headers(); self.end_headers()
     def _oauth_headers(self):
         # TriForce lesson: consent redirect needs form-action https and
         # COOP allow-popups on OAuth paths, or browsers block the flow.

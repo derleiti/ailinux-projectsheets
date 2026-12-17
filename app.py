@@ -2093,11 +2093,14 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Location",url)
         self._oauth_headers(); self.end_headers()
     def _oauth_headers(self):
-        # TriForce lesson: consent redirect needs form-action https and
-        # COOP allow-popups on OAuth paths, or browsers block the flow.
+        # Consent form submits only to the AILinux WordPress proof page;
+        # keep form-action narrow. Apache must not add a second, stricter
+        # CSP (browsers intersect policies and silently block the form).
+        # COOP allow-popups keeps the OAuth popup flow working.
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'")
+            "form-action 'self' https://ailinux.me; "
+            "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")

@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 5 Auto-Reprompt
+# AILinux ProjectSheets — Slice 6 OAuth live prep + scheduler
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -78,6 +78,25 @@ delivery never approves a gate, merge, release, deploy, deletion or
 cost, and the delivered entry says so. `board_auto_reprompt_status`
 and the brief show enabled/cooldown/paused/pending/delivered.
 
+Slice 6 adds OAuth live preparation plus scheduler and system
+messages. Refresh tokens are hashed, rotating (30 days, access token
+1 h), bound to client/resource/project grants; reuse of a rotated
+refresh token revokes the whole token family and is audit-logged.
+Revoking a refresh token revokes its family, revoking an access token
+only itself. The human consent page stub (`GET /oauth/consent`) shows
+client/agent/projects/role/scope, has no password form, and stays
+disabled until a WordPress-admin-proof verifier is injected
+server-side (`Board(..., wordpress_proof_verifier=...)`, contract in
+OAUTH_LIVE.md; mock verifier is test/local-dev only, default is deny).
+The scheduler (`Board.scheduler_tick`, thread on server start,
+`PROJECTSHEETS_SCHEDULER_INTERVAL` seconds, default 60, 0 = off)
+delivers pending approved auto-reprompts after cooldown/budget
+windows and expires claims/negotiations under all Slice 5 rules;
+status via `board_scheduler_status` (36 tools) and the brief. Claim,
+status and gate events appear as chat system messages
+(`kind=claim|status|gate`, author `system`, entry references, no chat
+budget, they prompt nobody).
+
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
 web UI at `/`, health at `/health`), tools via POST
 `{"tool":"board_*","arguments":{...}}` with
@@ -93,10 +112,11 @@ board_followup_store, board_followup_list, board_followup_get,
 board_followup_approve, board_followup_complete, board_followup_discard,
 board_budget_status, board_budget_set,
 board_auto_reprompt_status, board_auto_reprompt_set,
-board_auto_reprompt_pause_agent, board_auto_reprompt_run (35 tools).
+board_auto_reprompt_pause_agent, board_auto_reprompt_run,
+board_scheduler_status (36 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (47 tests).
+Tests: `cd tests && python3 -m unittest -v` (59 tests).
 
 ## OAuth probe (discovery, DCR, PKCE, consent boundary)
 Implemented as a local probe, not live: protected-resource metadata
@@ -120,9 +140,7 @@ One consent = one revocable agent identity; grants cover exactly the
 consented projects, no silent expansion.
 
 ## Missing for live
-Real OAuth login/consent UI (WordPress admin proof), refresh tokens,
-web UI write/login, team chat across projects, system messages for
-claim/status/gate events, scheduler that runs pending auto-reprompt
-deliveries after cooldown/budget windows (delivery itself is Slice 5;
-trigger is approval, enable, or owner/lead run), GitHub repo, deploy to
-projectsheets.ailinux.me (own Go).
+Real WordPress admin proof (mu-plugin + signed assertion check) and
+consent UI with AILinux login/session + CSRF, web UI write/login,
+team chat across projects, GitHub repo, deploy to
+projectsheets.ailinux.me (own Go). See OAUTH_LIVE.md.

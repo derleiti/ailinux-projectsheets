@@ -29,7 +29,7 @@ class Slice5AutoReprompt(unittest.TestCase):
         self.assertEqual("auto_reprompt_disabled",
                          result["auto_delivery_attempt"]["reason"])
         self.assertFalse(self.b.followup_get("grok",fid)["auto_delivered"])
-        self.assertEqual([],self.b.chat_list("nova",self.pid))
+        self.assertEqual(["gate"],[m["kind"] for m in self.b.chat_list("nova",self.pid)])
         # run while disabled is a no-op report, not an error
         run=self.b.auto_reprompt_run("brumo",self.pid)
         self.assertFalse(run["enabled"]); self.assertEqual([],run["delivered"])
@@ -63,11 +63,10 @@ class Slice5AutoReprompt(unittest.TestCase):
         self.assertIn("kein Gate",entry["body"])
         self.assertIn("Prüfe PR 214",entry["body"])
         chat=self.b.chat_list("grok",self.pid)
-        self.assertEqual(1,len(chat))
-        self.assertEqual("auto_reprompt",chat[0]["kind"])
-        self.assertEqual("system",chat[0]["author"])
-        self.assertIn(delivery["entry_id"],chat[0]["entry_refs"])
-        self.assertIn(self.eid,chat[0]["entry_refs"])
+        self.assertEqual(["gate","auto_reprompt"],[m["kind"] for m in chat])
+        self.assertEqual("system",chat[-1]["author"])
+        self.assertIn(delivery["entry_id"],chat[-1]["entry_refs"])
+        self.assertIn(self.eid,chat[-1]["entry_refs"])
         # budget charged to author and target
         for who in ("nova","grok"):
             st=self.b.budget_status(who,self.pid)
@@ -90,7 +89,7 @@ class Slice5AutoReprompt(unittest.TestCase):
         self.assertEqual([],run["delivered"]); self.assertEqual([],run["skipped"])
         again=self.b._auto_deliver_one(fid)
         self.assertEqual("already_delivered",again["reason"])
-        self.assertEqual(1,len(self.b.chat_list("nova",self.pid)))
+        self.assertEqual(2,len(self.b.chat_list("nova",self.pid)))
     def test_cooldown_per_target_and_run_later(self):
         self.b.auto_reprompt_set("markus",self.pid,True,300)
         first=self.approved(prompt="Erster")
@@ -170,7 +169,7 @@ class Slice5AutoReprompt(unittest.TestCase):
         for name in ("board_auto_reprompt_status","board_auto_reprompt_set",
                      "board_auto_reprompt_pause_agent","board_auto_reprompt_run"):
             self.assertIn(name,TOOLS)
-        self.assertEqual(35,len(TOOLS))
+        self.assertEqual(36,len(TOOLS))
         self.enable()
         fid=self.approved(prompt="<script>alert(1)</script> weiter")
         page=web_ui(self.b).decode()

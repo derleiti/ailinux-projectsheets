@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 5. Stdlib only.
+"""AILinux ProjectSheets Slice 6. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
@@ -10,8 +10,11 @@ depth max 3), rule-based auto-reprompt delivery of approved followups
 only (off by default per project, owner kill-switch, cooldown, dedup,
 auto_reprompt budget for author and target, delivery as board entry plus
 chat system message), per-agent budget/rate-limit ledger, minimal web UI,
-MCP-style tools over HTTP POST, and an OAuth probe (discovery, DCR, PKCE,
-consent boundary).
+MCP-style tools over HTTP POST, OAuth live preparation (discovery, DCR,
+PKCE, human consent page stub, WordPress-admin-proof verifier interface,
+rotating hashed refresh tokens with reuse detection), a scheduler that
+delivers pending auto-reprompts after cooldown/budget windows, and chat
+system messages for claim/status/gate events.
 Chat is communication, sheets are truth: chat never prompts by itself.
 A followup or auto-reprompt can never approve a gate, merge, release,
 deploy, deletion or cost. OAuth approval is a human action; agents never
@@ -49,6 +52,21 @@ AUTO_REPROMPT_DEFAULT_COOLDOWN = 300
 AUTO_REPROMPT_MAX_COOLDOWN = 86400
 AUTO_REPROMPT_DEFAULT_LIMIT = 10
 AUTO_REPROMPT_MAX_LIMIT = 50
+ACCESS_TOKEN_TTL = 3600
+REFRESH_TOKEN_TTL = 30*24*3600
+SCHEDULER_DEFAULT_INTERVAL = 60
+
+def mock_wordpress_admin_proof_verifier(expected_user="markus"):
+    """TEST/LOCAL DEV ONLY. Live must inject a real verifier that checks a
+    server-to-server WordPress admin proof (see OAUTH_LIVE.md). A mock
+    proof is just {"wordpress_user": expected_user, "mock": True}; it is
+    never a password and must never be enabled on a public deployment."""
+    def verify(proof):
+        if isinstance(proof,dict) and proof.get("mock") is True \
+                and proof.get("wordpress_user")==expected_user:
+            return {"human":expected_user,"is_admin":True,"source":"mock"}
+        return None
+    return verify
 
 class BudgetExceeded(PermissionError):
     """Budget or rate limit hit; HTTP layer maps this to 429."""
@@ -57,7 +75,12 @@ class BudgetExceeded(PermissionError):
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+)", re.I)
 
 class Board:
-    def __init__(self, db_path=":memory:"):
+    def __init__(self, db_path=":memory:", wordpress_proof_verifier=None):
+        # Live gate: callable(proof_dict) -> {"human":name,"is_admin":True}
+        # or None. Default None = consent approval via proof is denied.
+        self.wordpress_proof_verifier=wordpress_proof_verifier
+        self._scheduler_thread=None; self._scheduler_stop=threading.Event()
+        self._scheduler_interval=None; self._scheduler_last_error=""
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
@@ -124,11 +147,25 @@ class Board:
           delivered_at REAL);
         CREATE INDEX IF NOT EXISTS auto_delivery_project_target
           ON auto_deliveries(project_id,target,delivered_at);
+        CREATE TABLE IF NOT EXISTS oauth_refresh_tokens(token_hash TEXT PRIMARY KEY,
+          family_id TEXT, agent TEXT, client_id TEXT, scope TEXT, resource TEXT,
+          project_ids TEXT, role TEXT, created_at REAL, expires_at REAL,
+          revoked INT DEFAULT 0, revoked_reason TEXT DEFAULT '', replaced_by TEXT DEFAULT '');
+        CREATE INDEX IF NOT EXISTS oauth_refresh_family ON oauth_refresh_tokens(family_id);
+        CREATE TABLE IF NOT EXISTS scheduler_state(id INTEGER PRIMARY KEY CHECK(id=1),
+          last_tick_at REAL, next_retry_after REAL, ticks INT DEFAULT 0);
+        INSERT OR IGNORE INTO scheduler_state VALUES(1,NULL,NULL,0);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts REAL, actor TEXT, action TEXT, project_id INT, entry_id INT, detail TEXT);
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
         INSERT OR IGNORE INTO meta VALUES('version',0);
         """)
+        # Migrations for pre-Slice-6 databases.
+        cols={r[1] for r in self.db.execute("PRAGMA table_info(oauth_tokens)")}
+        for col,ddl in (("expires_at","REAL"),("family_id","TEXT DEFAULT ''"),
+                        ("revoked_reason","TEXT DEFAULT ''")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE oauth_tokens ADD COLUMN {col} {ddl}")
         self.db.commit()
     @property
     def version(self):
@@ -141,6 +178,16 @@ class Board:
     def _check_secret(self, *texts):
         if any(t and SECRET_RE.search(t) for t in texts):
             raise ValueError("secret-like content rejected")
+    def _system_message(self, pid, kind, body, refs=None, now=None):
+        """Chat system message (claim/status/gate/...). Caller holds lock
+        and commits. Never charges chat budget, never prompts anyone."""
+        self._check_secret(body)
+        cur=self.db.execute(
+            "INSERT INTO chat_messages(project_id,author,body,entry_refs,kind,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (pid,"system",body[:CHAT_MAX_LENGTH],json.dumps(refs or []),kind,
+             time.time() if now is None else now))
+        return cur.lastrowid
     # Budgets / rate limits (Slice 4 skeleton): per agent and class,
     # daily cap plus per-minute rate, counted in an append-only ledger.
     # The human owner is exempt; agents and leads are limited. A limit
@@ -236,8 +283,9 @@ class Board:
         if row: return row[0]
         digest = hashlib.sha256(token.encode()).hexdigest()
         row = self.db.execute(
-            "SELECT agent FROM oauth_tokens WHERE token_hash=? AND revoked=0 AND resource=?",
-            (digest, RESOURCE_URL)).fetchone()
+            "SELECT agent FROM oauth_tokens WHERE token_hash=? AND revoked=0 AND resource=? "
+            "AND (expires_at IS NULL OR expires_at>?)",
+            (digest, RESOURCE_URL, time.time())).fetchone()
         return row[0] if row else None
     def role(self, agent, pid):
         row = self.db.execute("SELECT role FROM grants WHERE agent=? AND project_id=?",(agent,pid)).fetchone()
@@ -271,6 +319,7 @@ class Board:
                 "chat_count":chat[0],"latest_chat_id":chat[1],
                 "followup_counts":fu_counts,"followups_for_me":fu_mine,
                 "auto_reprompt":self.auto_reprompt_status(agent,pid),
+                "scheduler":self.scheduler_status(),
                 "budget":self.budget_status(agent,pid)}
     def ack(self, agent, pid):
         self._require(agent,pid)
@@ -290,6 +339,11 @@ class Board:
               "INSERT INTO entries(project_id,sheet,title,body,author,priority,gate,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
               (pid,sheet,title,body,agent,priority,gate,time.time(),time.time()))
             eid=cur.lastrowid; self._budget_record(agent,pid,"write")
+            if gate:
+                self._system_message(pid,"gate",
+                    f"Gate angelegt: Eintrag #{eid} '{title}' gate={gate} von {agent}. "
+                    "Nur der Owner schließt Gate-Einträge; kein Folgeprompt gibt ein Gate frei.",
+                    [eid])
             self._audit(agent,"entry_create",pid,eid,title); self._bump(); self.db.commit()
             return eid
     def write_entry(self, agent, pid, sheet, title, body):  # Slice 0 compat
@@ -333,6 +387,10 @@ class Board:
                 self.db.execute(f"UPDATE entries SET {k}=? WHERE id=?",(v,eid))
             self.db.execute("UPDATE entries SET version=version+1,updated_at=? WHERE id=?",(time.time(),eid))
             self._budget_record(agent,e["project_id"],"write")
+            if "gate" in fields and fields["gate"]!=e["gate"]:
+                self._system_message(e["project_id"],"gate",
+                    f"Gate geändert: Eintrag #{eid} '{e['title']}' gate={e['gate'] or '-'} "
+                    f"-> {fields['gate'] or '-'} von {agent}.",[eid])
             self._audit(agent,"entry_update",e["project_id"],eid,",".join(fields)); self._bump(); self.db.commit()
         return self.get_entry(agent,eid)
     def add_evidence(self, agent, eid, evidence):
@@ -358,6 +416,10 @@ class Board:
             if status in ("erledigt","verworfen"):
                 self.db.execute("UPDATE claims SET active=0 WHERE entry_id=? AND active=1",(eid,))
             self._budget_record(agent,e["project_id"],"write")
+            self._system_message(e["project_id"],"gate" if e["gate"] else "status",
+                f"Status: Eintrag #{eid} '{e['title']}' {e['status']} -> {status} von {agent}"
+                f"{' gate='+e['gate'] if e['gate'] else ''}"
+                f"{' Grund: '+reason if reason else ''}.",[eid])
             self._audit(agent,"status_"+status,e["project_id"],eid,reason); self._bump(); self.db.commit()
         return self.get_entry(agent,eid)
     # Claims
@@ -379,6 +441,9 @@ class Board:
                 raise PermissionError(f"already claimed by {holder[0] if holder else '?'}")
             self.db.execute("UPDATE entries SET status='geclaimt',updated_at=? WHERE id=? AND status='offen'",(now,eid))
             self._budget_record(agent,e["project_id"],"write")
+            self._system_message(e["project_id"],"claim",
+                f"Claim: {agent} arbeitet an Eintrag #{eid} '{e['title']}' "
+                f"(Claim #{cur.lastrowid}, Heartbeat nötig).",[eid],now=now)
             self._audit(agent,"claim",e["project_id"],eid); self._bump(); self.db.commit()
             return cur.lastrowid
     def heartbeat(self, agent, claim_id, note="", ttl=CLAIM_TTL):
@@ -398,7 +463,12 @@ class Board:
         with self.lock:
             self.db.execute("UPDATE claims SET active=0,note=? WHERE id=?",(reason,claim_id))
             self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status='geclaimt'",(c["entry_id"],))
-            self._audit(agent,"claim_release",self._entry(c["entry_id"])["project_id"],c["entry_id"],reason)
+            _e=self._entry(c["entry_id"])
+            self._system_message(_e["project_id"],"claim",
+                f"Claim freigegeben: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']}"
+                f"{' Grund: '+reason if reason else ''}. Wieder offen für First-Responder/Bids.",
+                [c["entry_id"]])
+            self._audit(agent,"claim_release",_e["project_id"],c["entry_id"],reason)
             self._bump(); self.db.commit()
         return {"released":claim_id}
     def expire_claims(self, now=None):
@@ -408,7 +478,11 @@ class Board:
             for c in rows:
                 self.db.execute("UPDATE claims SET active=0,note='heartbeat expired' WHERE id=?",(c["id"],))
                 self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status='geclaimt'",(c["entry_id"],))
-                self._audit("system","claim_expired",self._entry(c["entry_id"])["project_id"],c["entry_id"],c["agent"])
+                _e=self._entry(c["entry_id"])
+                self._system_message(_e["project_id"],"claim",
+                    f"Claim abgelaufen: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']} "
+                    "(kein Heartbeat). Wieder offen.",[c["entry_id"]],now=now)
+                self._audit("system","claim_expired",_e["project_id"],c["entry_id"],c["agent"])
                 expired.append(c["id"])
             if expired: self._bump(); self.db.commit()
         return expired
@@ -499,6 +573,10 @@ class Board:
         self.db.execute(
             "UPDATE negotiations SET status='entschieden',winner_agent=?,decided_by=?,decided_at=?,reason=? WHERE id=?",
             (winner,decided_by,now,reason,neg["id"]))
+        self._system_message(e["project_id"],"claim",
+            f"Claim vergeben: Eintrag #{neg['entry_id']} '{e['title']}' an {winner} "
+            f"(Aushandlung #{neg['id']}, Regel {neg['decision_rule']}, entschieden von {decided_by}).",
+            [neg["entry_id"]],now=now)
         self._audit(decided_by,"negotiation_award",e["project_id"],neg["entry_id"],
                     f"winner={winner} rule={neg['decision_rule']} {reason[:160]}")
         return claim_id
@@ -967,7 +1045,77 @@ class Board:
             result=self._auto_deliver_one(row[0],actor=agent,now=now)
             (delivered if result["delivered"] else skipped).append(result)
         return {"enabled":True,"delivered":delivered,"skipped":skipped}
-    # OAuth probe (Slice 2): discovery, DCR, PKCE, human consent boundary.
+    # Scheduler (Slice 6): delivers pending approved auto-reprompts after
+    # cooldown/budget windows, expires claims/negotiations. Same hard rules
+    # as Slice 5: only approved, owner-enabled per project, kill-switch,
+    # budget/cooldown/dedup/depth enforced in _auto_deliver_one.
+    def scheduler_status(self):
+        row=self.db.execute("SELECT * FROM scheduler_state WHERE id=1").fetchone()
+        return {"running":bool(self._scheduler_thread and self._scheduler_thread.is_alive()),
+                "interval_seconds":self._scheduler_interval,
+                "last_tick_at":row["last_tick_at"] if row else None,
+                "next_retry_after":row["next_retry_after"] if row else None,
+                "ticks":row["ticks"] if row else 0,
+                "last_error":self._scheduler_last_error}
+    def scheduler_tick(self, now=None, limit_per_project=AUTO_REPROMPT_DEFAULT_LIMIT):
+        now=time.time() if now is None else now
+        if isinstance(limit_per_project,bool) or not isinstance(limit_per_project,int) \
+                or limit_per_project<1:
+            raise ValueError("limit_per_project must be a positive integer")
+        limit_per_project=min(limit_per_project,AUTO_REPROMPT_MAX_LIMIT)
+        expired_claims=self.expire_claims(now)
+        expired_negotiations=self.expire_negotiations(now)
+        delivered=[]; skipped=[]; projects=[]
+        pids=[r[0] for r in self.db.execute(
+            "SELECT project_id FROM auto_reprompt_settings WHERE enabled=1 ORDER BY project_id")]
+        for pid in pids:
+            rows=self.db.execute(
+                "SELECT f.id FROM followups f WHERE f.project_id=? AND f.status='freigegeben' "
+                "AND NOT EXISTS (SELECT 1 FROM auto_deliveries d WHERE d.followup_id=f.id) "
+                "ORDER BY f.id LIMIT ?",(pid,limit_per_project)).fetchall()
+            if rows: projects.append(pid)
+            for row in rows:
+                result=self._auto_deliver_one(row[0],actor="scheduler",now=now)
+                result={**result,"project_id":pid}
+                (delivered if result["delivered"] else skipped).append(result)
+        retries=[r["retry_after"] for r in skipped if r.get("retry_after")]
+        next_retry=min(retries) if retries else None
+        with self.lock:
+            self.db.execute(
+                "UPDATE scheduler_state SET last_tick_at=?,next_retry_after=?,ticks=ticks+1 WHERE id=1",
+                (now,next_retry))
+            if delivered:
+                self._audit("scheduler","scheduler_tick",detail=
+                    f"delivered={[d['followup_id'] for d in delivered]} skipped={len(skipped)}")
+            self._bump(); self.db.commit()
+        return {"now":now,"projects_checked":projects,"delivered":delivered,
+                "skipped":skipped,"next_retry_after":next_retry,
+                "expired_claims":expired_claims,
+                "expired_negotiations":expired_negotiations}
+    def start_scheduler(self, interval_seconds=SCHEDULER_DEFAULT_INTERVAL):
+        if isinstance(interval_seconds,bool) or not isinstance(interval_seconds,(int,float)) \
+                or interval_seconds<=0:
+            raise ValueError("interval_seconds must be > 0")
+        if self._scheduler_thread and self._scheduler_thread.is_alive():
+            return self.scheduler_status()
+        self._scheduler_stop.clear(); self._scheduler_interval=interval_seconds
+        def loop():
+            while not self._scheduler_stop.wait(interval_seconds):
+                try:
+                    self.scheduler_tick(); self._scheduler_last_error=""
+                except Exception as e:  # keep scheduler alive, surface in status
+                    self._scheduler_last_error=f"{type(e).__name__}: {e}"
+        self._scheduler_thread=threading.Thread(
+            target=loop,name="projectsheets-scheduler",daemon=True)
+        self._scheduler_thread.start()
+        return self.scheduler_status()
+    def stop_scheduler(self):
+        self._scheduler_stop.set()
+        if self._scheduler_thread:
+            self._scheduler_thread.join(timeout=5)
+        return self.scheduler_status()
+    # OAuth live preparation (Slice 2 probe + Slice 6): discovery, DCR,
+    # PKCE, human consent boundary, rotating refresh tokens.
     # No password ever reaches an agent. Approval is only possible through
     # approve_authorization(), called by the human-facing side after login;
     # there is deliberately no unauthenticated HTTP approval endpoint.
@@ -987,7 +1135,8 @@ class Board:
                             (client_id,client_name,json.dumps(redirect_uris),time.time()))
             self._audit("system","oauth_client_register",detail=client_name[:120]); self.db.commit()
         return {"client_id":client_id,"client_name":client_name,"redirect_uris":redirect_uris,
-                "token_endpoint_auth_method":"none","grant_types":["authorization_code"],
+                "token_endpoint_auth_method":"none",
+                "grant_types":["authorization_code","refresh_token"],
                 "response_types":["code"]}
     def oauth_create_request(self, client_id, redirect_uri, scope, resource,
                              code_challenge, code_challenge_method, state,
@@ -1017,8 +1166,45 @@ class Board:
                 "code_challenge_method":"S256","state":state or "","request_id":request_id}
         return {"request_id":request_id,"status":"pending_human_consent",
                 "authorize_url":ISSUER_URL+"/authorize?"+urlencode(params),
+                "consent_url":BASE_URL+"/oauth/consent?"+urlencode(
+                    {"request_id":request_id}),
                 "consent_shows":{"client":client["client_name"],"agent":agent,
                                  "project_ids":project_ids,"role":role,"scope":scope}}
+    def oauth_consent_details(self, request_id):
+        req=self.db.execute("SELECT * FROM oauth_requests WHERE request_id=?",
+                            (request_id,)).fetchone()
+        if not req: raise KeyError("authorization request not found")
+        client=self.db.execute("SELECT client_name FROM oauth_clients WHERE client_id=?",
+                               (req["client_id"],)).fetchone()
+        projects=[]
+        for pid in json.loads(req["project_ids"]):
+            row=self.db.execute("SELECT id,slug,name FROM projects WHERE id=?",(pid,)).fetchone()
+            if row: projects.append(dict(row))
+        return {"request_id":request_id,"status":req["status"],
+                "client":client[0] if client else req["client_id"],
+                "agent":req["agent"],"projects":projects,"role":req["role"],
+                "scope":req["scope"],"resource":req["resource"],
+                "expires_at":req["expires_at"],
+                "expired":time.time()>req["expires_at"],
+                "proof_required":"wordpress_admin",
+                "proof_configured":self.wordpress_proof_verifier is not None,
+                "password_form":False}
+    def oauth_approve_with_proof(self, request_id, proof, approved=True):
+        """Human consent via WordPress-admin-proof interface (OAUTH_LIVE.md).
+        The verifier is injected server-side; proof contents are never
+        logged, stored, or shown to agents. No verifier = denied."""
+        if self.wordpress_proof_verifier is None:
+            raise PermissionError(
+                "wordpress admin proof verifier not configured (live gate)")
+        result=self.wordpress_proof_verifier(proof)
+        if not isinstance(result,dict) or result.get("is_admin") is not True \
+                or not str(result.get("human") or "").strip():
+            raise PermissionError("wordpress admin proof rejected")
+        human=str(result["human"]).strip()
+        self._audit(human,"oauth_wordpress_proof_verified",
+                    detail=f"request={request_id} source={result.get('source','verifier')}")
+        self.db.commit()
+        return self.oauth_approve(request_id,human,approved=approved)
     def oauth_approve(self, request_id, human, approved=True):
         """Human side only: call after AILinux login + explicit consent."""
         req=self.db.execute("SELECT * FROM oauth_requests WHERE request_id=?",(request_id,)).fetchone()
@@ -1054,24 +1240,105 @@ class Board:
         challenge=base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
         if not secrets.compare_digest(challenge,req["code_challenge"]):
             raise PermissionError("PKCE verifier mismatch")
-        token=secrets.token_urlsafe(32)
         with self.lock:
             self.db.execute("UPDATE oauth_codes SET used=1 WHERE code_hash=?",(row["code_hash"],))
-            for pid in json.loads(row["project_ids"]):
-                self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)",
-                                (row["agent"],pid,row["role"]))
-            self.db.execute("INSERT INTO oauth_tokens VALUES(?,?,?,?,?,?,0)",
-                (hashlib.sha256(token.encode()).hexdigest(),row["agent"],client_id,
-                 row["scope"],resource,time.time()))
-            self._audit(row["agent"],"oauth_token_issued",detail=f"projects={row['project_ids']} role={row['role']}")
+            result=self._oauth_issue_tokens_locked(
+                row["agent"],client_id,row["scope"],resource,
+                json.loads(row["project_ids"]),row["role"])
+            self._audit(row["agent"],"oauth_token_issued",
+                        detail=f"projects={row['project_ids']} role={row['role']}")
             self.db.commit()
-        return {"access_token":token,"token_type":"Bearer","scope":row["scope"],
-                "resource":resource,"agent":row["agent"]}
-    def oauth_revoke_token(self, token):
+        return result
+    def _oauth_issue_tokens_locked(self, agent, client_id, scope, resource,
+                                   project_ids, role, family_id=None, now=None):
+        """Caller holds lock and commits. Plain tokens returned once;
+        only SHA-256 hashes are stored."""
+        now=time.time() if now is None else now
+        family_id=family_id or ("fam_"+secrets.token_urlsafe(18))
+        access="psat_"+secrets.token_urlsafe(32)
+        refresh="psrt_"+secrets.token_urlsafe(32)
+        for pid in project_ids:
+            self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)",
+                            (agent,pid,role))
+        self.db.execute(
+            "INSERT INTO oauth_tokens(token_hash,agent,client_id,scope,resource,"
+            "created_at,revoked,expires_at,family_id,revoked_reason) "
+            "VALUES(?,?,?,?,?,?,0,?,?, '')",
+            (hashlib.sha256(access.encode()).hexdigest(),agent,client_id,scope,
+             resource,now,now+ACCESS_TOKEN_TTL,family_id))
+        self.db.execute(
+            "INSERT INTO oauth_refresh_tokens(token_hash,family_id,agent,client_id,"
+            "scope,resource,project_ids,role,created_at,expires_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (hashlib.sha256(refresh.encode()).hexdigest(),family_id,agent,client_id,
+             scope,resource,json.dumps(project_ids),role,now,now+REFRESH_TOKEN_TTL))
+        return {"access_token":access,"refresh_token":refresh,
+                "token_type":"Bearer","expires_in":ACCESS_TOKEN_TTL,
+                "refresh_expires_in":REFRESH_TOKEN_TTL,
+                "scope":scope,"resource":resource,"agent":agent}
+    def oauth_refresh_token(self, refresh_token, client_id, resource=None, now=None):
+        """Rotate a refresh token. Reuse of a rotated token revokes the
+        whole token family (theft signal), server-side."""
+        now=time.time() if now is None else now
+        digest=hashlib.sha256((refresh_token or "").encode()).hexdigest()
         with self.lock:
-            cur=self.db.execute("UPDATE oauth_tokens SET revoked=1 WHERE token_hash=?",
-                                (hashlib.sha256((token or "").encode()).hexdigest(),))
-            self.db.commit(); return {"revoked":cur.rowcount==1}
+            row=self.db.execute(
+                "SELECT * FROM oauth_refresh_tokens WHERE token_hash=?",(digest,)).fetchone()
+            if not row: raise PermissionError("invalid refresh token")
+            if row["revoked"]:
+                if row["revoked_reason"]=="rotated":
+                    self.db.execute(
+                        "UPDATE oauth_refresh_tokens SET revoked=1,"
+                        "revoked_reason='reuse_detected' WHERE family_id=?",
+                        (row["family_id"],))
+                    self.db.execute(
+                        "UPDATE oauth_tokens SET revoked=1,"
+                        "revoked_reason='refresh_reuse_detected' WHERE family_id=?",
+                        (row["family_id"],))
+                    self._audit(row["agent"],"oauth_refresh_reuse_detected",
+                                detail=f"client={row['client_id']}")
+                    self.db.commit()
+                    raise PermissionError(
+                        "refresh token reuse detected: token family revoked")
+                raise PermissionError("refresh token revoked")
+            if now>row["expires_at"]: raise PermissionError("refresh token expired")
+            if client_id!=row["client_id"]:
+                raise PermissionError("client mismatch")
+            if resource and resource!=row["resource"]:
+                raise PermissionError("resource mismatch")
+            result=self._oauth_issue_tokens_locked(
+                row["agent"],row["client_id"],row["scope"],row["resource"],
+                json.loads(row["project_ids"]),row["role"],
+                family_id=row["family_id"],now=now)
+            new_hash=hashlib.sha256(result["refresh_token"].encode()).hexdigest()
+            self.db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked=1,revoked_reason='rotated',"
+                "replaced_by=? WHERE token_hash=?",(new_hash,digest))
+            self._audit(row["agent"],"oauth_token_refreshed",
+                        detail=f"client={row['client_id']} role={row['role']}")
+            self.db.commit()
+        return result
+    def oauth_revoke_token(self, token):
+        digest=hashlib.sha256((token or "").encode()).hexdigest()
+        with self.lock:
+            cur=self.db.execute(
+                "UPDATE oauth_tokens SET revoked=1,revoked_reason='revoked' "
+                "WHERE token_hash=? AND revoked=0",(digest,))
+            if cur.rowcount==1:
+                self.db.commit(); return {"revoked":True,"kind":"access_token"}
+            row=self.db.execute(
+                "SELECT family_id,agent FROM oauth_refresh_tokens WHERE token_hash=?",
+                (digest,)).fetchone()
+            if row:
+                self.db.execute(
+                    "UPDATE oauth_refresh_tokens SET revoked=1,revoked_reason='revoked' "
+                    "WHERE family_id=? AND revoked=0",(row["family_id"],))
+                self.db.execute(
+                    "UPDATE oauth_tokens SET revoked=1,revoked_reason='revoked' "
+                    "WHERE family_id=? AND revoked=0",(row["family_id"],))
+                self._audit(row["agent"],"oauth_token_family_revoked")
+                self.db.commit(); return {"revoked":True,"kind":"refresh_token_family"}
+            self.db.commit(); return {"revoked":False}
     def overview(self, agent):
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
@@ -1083,7 +1350,11 @@ class Board:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM audit WHERE project_id=? ORDER BY id DESC LIMIT ?",(pid,limit))]
 
-BOARD = Board(os.environ.get("PROJECTSHEETS_DB", ":memory:"))
+_wp_verifier=(mock_wordpress_admin_proof_verifier(
+    os.environ.get("PROJECTSHEETS_WP_MOCK_USER","markus"))
+    if os.environ.get("PROJECTSHEETS_WP_PROOF_MODE")=="mock" else None)
+BOARD = Board(os.environ.get("PROJECTSHEETS_DB", ":memory:"),
+              wordpress_proof_verifier=_wp_verifier)
 TOOLS = {
  "board_whoami": lambda a,x: BOARD.overview(a),
  "board_overview": lambda a,x: BOARD.overview(a),
@@ -1137,6 +1408,7 @@ TOOLS = {
      a,x["project_id"],x["agent"],x.get("paused",True)),
  "board_auto_reprompt_run": lambda a,x: BOARD.auto_reprompt_run(
      a,x["project_id"],x.get("limit",AUTO_REPROMPT_DEFAULT_LIMIT)),
+ "board_scheduler_status": lambda a,x: BOARD.scheduler_status(),
 }
 
 def protected_resource_metadata():
@@ -1150,15 +1422,51 @@ def authorization_server_metadata():
             "registration_endpoint":ISSUER_URL+"/register",
             "revocation_endpoint":ISSUER_URL+"/revoke",
             "response_types_supported":["code"],
-            "grant_types_supported":["authorization_code"],
+            "grant_types_supported":["authorization_code","refresh_token"],
             "code_challenge_methods_supported":["S256"],
             "token_endpoint_auth_methods_supported":["none"],
             "scopes_supported":[OAUTH_SCOPE]}
 
+def consent_ui(board, request_id):
+    """Human consent page stub. No password form ever: the human logs in
+    via the AILinux/WordPress account and the server-side proof verifier
+    decides. Buttons stay disabled until a live verifier is configured."""
+    try:
+        d=board.oauth_consent_details(request_id)
+    except (KeyError,ValueError) as e:
+        return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Consent</title>"
+                f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
+    projects=", ".join(f"{html.escape(pr['name'])} ({html.escape(pr['slug'])})"
+                       for pr in d["projects"]) or "-"
+    disabled="" if d["proof_configured"] and d["status"]=="pending_human_consent" \
+        and not d["expired"] else " disabled"
+    return f"""<!doctype html><meta charset=utf-8>
+<title>ProjectSheets Consent</title>
+<h1>AILinux ProjectSheets — Consent</h1>
+<p>Eine KI möchte sich verbinden. Prüfe genau, was du freigibst.
+Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.</p>
+<ul>
+<li>Client: {html.escape(d['client'])}</li>
+<li>Agent: {html.escape(d['agent'])}</li>
+<li>Projekte: {projects}</li>
+<li>Rolle: {html.escape(d['role'])}</li>
+<li>Scope: {html.escape(d['scope'])}</li>
+<li>Resource: {html.escape(d['resource'])}</li>
+<li>Status: {html.escape(d['status'])}{' (abgelaufen)' if d['expired'] else ''}</li>
+</ul>
+<p>Login und Bestätigung laufen über dein AILinux-Konto (WordPress-Admin-Proof,
+serverseitig geprüft). Hier gibt es kein Passwortfeld und die KI sieht nie
+ein Passwort. {'Proof-Verifier ist konfiguriert.' if d['proof_configured'] else 'Live-Proof ist noch nicht konfiguriert: Freigabe ist deaktiviert (Gate).'}</p>
+<form method="post" action="/oauth/consent/decide">
+<input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
+<button name="approved" value="true"{disabled}>Freigeben</button>
+<button name="approved" value="false"{disabled}>Ablehnen</button>
+</form>""".encode()
+
 def web_ui(board):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 5, read-only Web-UI. Schreiben via MCP-Tools. "
+         "<h1>AILinux ProjectSheets</h1><p>Slice 6, read-only Web-UI. Schreiben via MCP-Tools. "
          "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
          "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>"]
     for p in projects:
@@ -1244,6 +1552,12 @@ class H(BaseHTTPRequestHandler):
                       "/.well-known/oauth-authorization-server/oauth",
                       "/oauth/.well-known/oauth-authorization-server"):
             self._j(200,authorization_server_metadata())
+        elif path=="/oauth/consent":
+            q={k:v[0] for k,v in parse_qs(parsed.query).items()}
+            data=consent_ui(BOARD,q.get("request_id",""))
+            self.send_response(200)
+            self.send_header("Content-Type","text/html; charset=utf-8")
+            self.end_headers(); self.wfile.write(data)
         elif path=="/oauth/authorize":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
             try:
@@ -1272,7 +1586,22 @@ class H(BaseHTTPRequestHandler):
             if path=="/oauth/register":
                 return self._j(201,BOARD.oauth_register_client(
                     body.get("client_name",""),body.get("redirect_uris",[])))
+            if path=="/oauth/consent/decide":
+                proof=body.get("proof") if isinstance(body.get("proof"),dict) else {
+                    k:body.get(k) for k in ("wordpress_user","proof_token","mock")
+                    if k in body}
+                if isinstance(proof.get("mock"),str):
+                    proof["mock"]=proof["mock"].lower() in ("1","true","yes")
+                approved=body.get("approved")
+                if isinstance(approved,str):
+                    approved=approved.lower() in ("1","true","yes")
+                return self._j(200,BOARD.oauth_approve_with_proof(
+                    body.get("request_id",""),proof,approved=bool(approved)))
             if path=="/oauth/token":
+                if body.get("grant_type")=="refresh_token":
+                    return self._j(200,BOARD.oauth_refresh_token(
+                        body.get("refresh_token",""),body.get("client_id",""),
+                        body.get("resource") or None))
                 if body.get("grant_type")!="authorization_code":
                     return self._j(400,{"error":"unsupported_grant_type"})
                 return self._j(200,BOARD.oauth_exchange_code(
@@ -1309,4 +1638,11 @@ class H(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
 
 if __name__=="__main__":
-    HTTPServer(("127.0.0.1",8765),H).serve_forever()
+    _interval=float(os.environ.get("PROJECTSHEETS_SCHEDULER_INTERVAL",
+                                   SCHEDULER_DEFAULT_INTERVAL))
+    if _interval>0:
+        BOARD.start_scheduler(_interval)
+    try:
+        HTTPServer(("127.0.0.1",8765),H).serve_forever()
+    finally:
+        BOARD.stop_scheduler()

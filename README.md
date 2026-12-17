@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 3 Group chat
+# AILinux ProjectSheets — Slice 4 Followups + budgets
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -29,7 +29,33 @@ reject UPDATE/DELETE), every post is audited, project isolation holds
 for read, search and post, and `board_get_entry` returns the chat
 messages referencing an entry. The web UI shows the latest chat
 messages under the chat sheet. Chat is communication, sheets are
-truth: no auto-prompts are sent from chat (followups are Slice 4+).
+truth: no auto-prompts are sent from chat.
+
+Slice 4 adds the manual followup-prompt store in the `folgeprompts`
+sheet: `board_followup_store` (target agent or `team`, prompt max 4000
+chars, reason required, secret-scanned, brief/ack required, optional
+`parent_id`/`entry_ref`/`expires_at`) creates status `entwurf`.
+Only owner/lead approve (`board_followup_approve`, author cannot
+self-approve unless owner) to `freigegeben`; the target (or owner/lead,
+or anyone for `team`) completes with evidence (`board_followup_complete`)
+to `erledigt`; author or owner/lead discards with reason
+(`board_followup_discard`) to `verworfen`. Dedup: same target + normalized
+prompt hash is rejected while active and within a 60-minute window
+(discarded frees it). Chain depth derives from `parent_id`, max 3,
+deeper is rejected server-side. NO auto-reprompt: approval delivers
+nothing, the target picks approved followups up via
+`board_followup_list` or the brief (`followups_for_me`). A followup can
+never approve a gate, merge, release or deploy.
+
+Slice 4 also adds the budget/rate-limit skeleton: per agent and class
+(`write` 500/day 60/min, `chat` 200/30, `followup` 50/10,
+`auto_reprompt` 30/5 as a class only, delivery is Slice 5), counted in
+an append-only ledger, enforced on entry create/update/evidence/status/
+claim, chat post and followup store. The human owner is exempt.
+`board_budget_status` shows own usage (owner/lead may view others),
+`board_budget_set` is owner-only, limit 0 blocks a class entirely.
+Overruns raise BudgetExceeded, HTTP 429 with `Retry-After`; failed
+operations do not consume budget.
 
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
 web UI at `/`, health at `/health`), tools via POST
@@ -41,11 +67,13 @@ board_get_entry, board_update_entry, board_add_evidence,
 board_set_status, board_claim, board_heartbeat,
 board_release_claim, board_audit, board_open_negotiation, board_bid,
 board_list_bids, board_negotiation_status, board_close_negotiation,
-board_chat_post, board_chat_list, board_chat_read, board_chat_search
-(23 tools).
+board_chat_post, board_chat_list, board_chat_read, board_chat_search,
+board_followup_store, board_followup_list, board_followup_get,
+board_followup_approve, board_followup_complete, board_followup_discard,
+board_budget_status, board_budget_set (31 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (27 tests).
+Tests: `cd tests && python3 -m unittest -v` (37 tests).
 
 ## OAuth probe (discovery, DCR, PKCE, consent boundary)
 Implemented as a local probe, not live: protected-resource metadata
@@ -71,6 +99,7 @@ consented projects, no silent expansion.
 ## Missing for live
 Real OAuth login/consent UI (WordPress admin proof), refresh tokens,
 web UI write/login, team chat across projects, system messages for
-claim/status/gate events, followups/auto-reprompt (Slice 4/5),
-budgets/rate-limits, GitHub repo, deploy to
+claim/status/gate events, auto-reprompt with cooldown/kill-switch
+(Slice 5, manual followups and budget skeleton are Slice 4),
+GitHub repo, deploy to
 projectsheets.ailinux.me (own Go).

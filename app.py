@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 3. Stdlib only.
+"""AILinux ProjectSheets Slice 4. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
 first-responder claims plus negotiation/bids, persistent searchable group
-chat per project with entry references, minimal web UI, MCP-style tools over
-HTTP POST, and an OAuth probe (discovery, DCR, PKCE, consent boundary).
-Chat is communication, sheets are truth: no auto-prompts are sent from chat.
+chat per project with entry references, manual followup-prompt store
+(draft -> owner/lead approval -> done with evidence; dedup hash, chain
+depth max 3, NO auto-reprompt yet), per-agent budget/rate-limit ledger,
+minimal web UI, MCP-style tools over HTTP POST, and an OAuth probe
+(discovery, DCR, PKCE, consent boundary).
+Chat is communication, sheets are truth: no auto-prompts are sent from chat
+or from the followup store. A followup can never approve a gate.
 OAuth approval is a human action; agents never see passwords.
 Probe tokens are opaque, not production credentials.
 """
@@ -28,6 +32,20 @@ DECISION_RULES = {"lead", "confidence"}
 CHAT_MAX_LENGTH = 4000
 CHAT_DEFAULT_LIMIT = 50
 CHAT_MAX_LIMIT = 200
+FOLLOWUP_STATUSES = {"entwurf","freigegeben","erledigt","verworfen"}
+FOLLOWUP_MAX_LENGTH = 4000
+FOLLOWUP_MAX_DEPTH = 3
+FOLLOWUP_DEDUP_WINDOW = 60*60
+# Budget classes: (daily limit, per-minute rate limit) per agent.
+# Loop/fairness limits protecting free quotas, not money limits.
+# auto_reprompt exists as a class only; delivery is Slice 5, not built.
+BUDGET_CLASSES = {"write":(500,60), "chat":(200,30),
+                  "followup":(50,10), "auto_reprompt":(30,5)}
+
+class BudgetExceeded(PermissionError):
+    """Budget or rate limit hit; HTTP layer maps this to 429."""
+    def __init__(self, message, retry_after=60):
+        super().__init__(message); self.retry_after = retry_after
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+)", re.I)
 
 class Board:
@@ -72,6 +90,20 @@ class Board:
         CREATE INDEX IF NOT EXISTS chat_project_id ON chat_messages(project_id,id);
         CREATE TRIGGER IF NOT EXISTS chat_no_update BEFORE UPDATE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
         CREATE TRIGGER IF NOT EXISTS chat_no_delete BEFORE DELETE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
+        CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY, project_id INT, author TEXT,
+          target TEXT, title TEXT DEFAULT '', prompt TEXT, reason TEXT DEFAULT '',
+          budget_class TEXT DEFAULT 'followup', status TEXT DEFAULT 'entwurf',
+          parent_id INT, chain_depth INT DEFAULT 0, entry_ref INT,
+          dedup_hash TEXT, decided_by TEXT DEFAULT '', decided_at REAL,
+          evidence TEXT DEFAULT '', expires_at REAL, created_at REAL, updated_at REAL);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_active_followup
+          ON followups(project_id,dedup_hash) WHERE status IN ('entwurf','freigegeben');
+        CREATE INDEX IF NOT EXISTS followup_project ON followups(project_id,status,id);
+        CREATE TABLE IF NOT EXISTS budget_limits(agent TEXT, class TEXT,
+          daily_limit INT, per_minute INT, PRIMARY KEY(agent,class));
+        CREATE TABLE IF NOT EXISTS budget_ledger(id INTEGER PRIMARY KEY, agent TEXT,
+          project_id INT, class TEXT, units INT DEFAULT 1, ts REAL);
+        CREATE INDEX IF NOT EXISTS budget_agent_class_ts ON budget_ledger(agent,class,ts);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts REAL, actor TEXT, action TEXT, project_id INT, entry_id INT, detail TEXT);
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
@@ -89,6 +121,79 @@ class Board:
     def _check_secret(self, *texts):
         if any(t and SECRET_RE.search(t) for t in texts):
             raise ValueError("secret-like content rejected")
+    # Budgets / rate limits (Slice 4 skeleton): per agent and class,
+    # daily cap plus per-minute rate, counted in an append-only ledger.
+    # The human owner is exempt; agents and leads are limited. A limit
+    # of 0 blocks the class entirely (acts as a per-agent kill switch).
+    def _budget_limits(self, agent, cls):
+        row=self.db.execute("SELECT daily_limit,per_minute FROM budget_limits WHERE agent=? AND class=?",
+                            (agent,cls)).fetchone()
+        return (row[0],row[1]) if row else BUDGET_CLASSES[cls]
+    def _budget_check(self, agent, pid, cls, units=1):
+        if cls not in BUDGET_CLASSES: raise ValueError(f"unknown budget class {cls}")
+        if pid is not None and self.role(agent,pid)=="owner": return
+        daily,per_minute=self._budget_limits(agent,cls)
+        now=time.time(); day_start=now-(now%86400)
+        used_day=self.db.execute(
+            "SELECT COALESCE(SUM(units),0) FROM budget_ledger WHERE agent=? AND class=? AND ts>=?",
+            (agent,cls,day_start)).fetchone()[0]
+        if used_day+units>daily:
+            raise BudgetExceeded(
+                f"budget exceeded: {cls} {used_day}/{daily} today for {agent}",
+                retry_after=max(1,int(day_start+86400-now)))
+        recent=self.db.execute(
+            "SELECT ts,units FROM budget_ledger WHERE agent=? AND class=? AND ts>? ORDER BY ts",
+            (agent,cls,now-60)).fetchall()
+        if sum(r[1] for r in recent)+units>per_minute:
+            retry=max(1,int(recent[0][0]+60-now)) if recent else 60
+            raise BudgetExceeded(
+                f"rate limit exceeded: {cls} max {per_minute}/min for {agent}",
+                retry_after=retry)
+    def _budget_record(self, agent, pid, cls, units=1):
+        if pid is not None and self.role(agent,pid)=="owner": return
+        self.db.execute("INSERT INTO budget_ledger(agent,project_id,class,units,ts) VALUES(?,?,?,?,?)",
+                        (agent,pid,cls,units,time.time()))
+    def budget_set(self, agent, pid, target, cls, daily_limit, per_minute=None):
+        self._require(agent,pid)
+        if self.role(agent,pid)!="owner":
+            raise PermissionError("only owner sets budget limits")
+        if cls not in BUDGET_CLASSES: raise ValueError(f"unknown budget class {cls}")
+        if not isinstance(daily_limit,int) or isinstance(daily_limit,bool) or daily_limit<0:
+            raise ValueError("daily_limit must be an integer >= 0")
+        if per_minute is None: per_minute=BUDGET_CLASSES[cls][1]
+        if not isinstance(per_minute,int) or isinstance(per_minute,bool) or per_minute<0:
+            raise ValueError("per_minute must be an integer >= 0")
+        if not self.can_read(target,pid):
+            raise ValueError(f"agent {target} has no grant in this project")
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO budget_limits VALUES(?,?,?,?)",
+                            (target,cls,daily_limit,per_minute))
+            self._audit(agent,"budget_set",pid,
+                        detail=f"agent={target} class={cls} daily={daily_limit} per_minute={per_minute}")
+            self._bump(); self.db.commit()
+        return self.budget_status(agent,pid,target)
+    def budget_status(self, agent, pid=None, target=None):
+        target=target or agent
+        if target!=agent:
+            if pid is None: raise ValueError("project_id required to view another agent")
+            self._require(agent,pid)
+            if self.role(agent,pid) not in ("owner","lead"):
+                raise PermissionError("only owner/lead view other agents' budgets")
+        now=time.time(); day_start=now-(now%86400)
+        classes={}
+        for cls in BUDGET_CLASSES:
+            daily,per_minute=self._budget_limits(target,cls)
+            used=self.db.execute(
+                "SELECT COALESCE(SUM(units),0) FROM budget_ledger WHERE agent=? AND class=? AND ts>=?",
+                (target,cls,day_start)).fetchone()[0]
+            last_minute=self.db.execute(
+                "SELECT COALESCE(SUM(units),0) FROM budget_ledger WHERE agent=? AND class=? AND ts>?",
+                (target,cls,now-60)).fetchone()[0]
+            classes[cls]={"used_today":used,"daily_limit":daily,
+                          "remaining_today":max(0,daily-used),
+                          "used_last_minute":last_minute,"per_minute":per_minute}
+        exempt=pid is not None and self.role(target,pid)=="owner"
+        return {"agent":target,"owner_exempt":exempt,"classes":classes}
     def create_project(self, slug, name, goal, owner):
         with self.lock:
             cur = self.db.execute("INSERT INTO projects(slug,name,goal,owner,created_at) VALUES(?,?,?,?,?)",
@@ -136,9 +241,16 @@ class Board:
             "SELECT id,title,gate,status FROM entries WHERE project_id=? AND gate!='' AND status NOT IN ('erledigt','verworfen')",(pid,))]
         chat = self.db.execute(
             "SELECT COUNT(*),COALESCE(MAX(id),0) FROM chat_messages WHERE project_id=?",(pid,)).fetchone()
+        fu_counts = {r[0]:r[1] for r in self.db.execute(
+            "SELECT status,COUNT(*) FROM followups WHERE project_id=? GROUP BY status",(pid,))}
+        fu_mine = [dict(r) for r in self.db.execute(
+            "SELECT id,target,title,chain_depth,author FROM followups WHERE project_id=? "
+            "AND status='freigegeben' AND target IN (?, 'team') ORDER BY id",(pid,agent))]
         return {"project":p[0],"name":p[1],"goal":p[2],"sheets":sheets,"version":self.version,
                 "entry_counts":counts,"open_gates":gates,
-                "chat_count":chat[0],"latest_chat_id":chat[1]}
+                "chat_count":chat[0],"latest_chat_id":chat[1],
+                "followup_counts":fu_counts,"followups_for_me":fu_mine,
+                "budget":self.budget_status(agent,pid)}
     def ack(self, agent, pid):
         self._require(agent,pid)
         with self.lock:
@@ -151,11 +263,13 @@ class Board:
         if sheet not in STANDARD_SHEETS: raise ValueError(f"unknown sheet {sheet}")
         if priority not in PRIORITIES: raise ValueError(f"unknown priority {priority}")
         self._check_secret(title,body)
+        self._budget_check(agent,pid,"write")
         with self.lock:
             cur=self.db.execute(
               "INSERT INTO entries(project_id,sheet,title,body,author,priority,gate,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
               (pid,sheet,title,body,agent,priority,gate,time.time(),time.time()))
-            eid=cur.lastrowid; self._audit(agent,"entry_create",pid,eid,title); self._bump(); self.db.commit()
+            eid=cur.lastrowid; self._budget_record(agent,pid,"write")
+            self._audit(agent,"entry_create",pid,eid,title); self._bump(); self.db.commit()
             return eid
     def write_entry(self, agent, pid, sheet, title, body):  # Slice 0 compat
         return self.create_entry(agent,pid,sheet,title,body)
@@ -191,18 +305,22 @@ class Board:
         fields={k:v for k,v in fields.items() if k in allowed}
         if "priority" in fields and fields["priority"] not in PRIORITIES: raise ValueError("unknown priority")
         self._check_secret(*[str(v) for v in fields.values()])
+        self._budget_check(agent,e["project_id"],"write")
         with self.lock:
             if e["version"]!=version: raise ValueError("version conflict: reload entry")
             for k,v in fields.items():
                 self.db.execute(f"UPDATE entries SET {k}=? WHERE id=?",(v,eid))
             self.db.execute("UPDATE entries SET version=version+1,updated_at=? WHERE id=?",(time.time(),eid))
+            self._budget_record(agent,e["project_id"],"write")
             self._audit(agent,"entry_update",e["project_id"],eid,",".join(fields)); self._bump(); self.db.commit()
         return self.get_entry(agent,eid)
     def add_evidence(self, agent, eid, evidence):
         e=self._entry(eid); self._require_ack(agent,e["project_id"]); self._check_secret(evidence)
+        self._budget_check(agent,e["project_id"],"write")
         with self.lock:
             new=(e["evidence"]+"\n"+evidence).strip()
             self.db.execute("UPDATE entries SET evidence=?,version=version+1,updated_at=? WHERE id=?",(new,time.time(),eid))
+            self._budget_record(agent,e["project_id"],"write")
             self._audit(agent,"evidence_add",e["project_id"],eid,evidence[:200]); self._bump(); self.db.commit()
         return self.get_entry(agent,eid)
     def set_status(self, agent, eid, status, reason=""):
@@ -213,10 +331,12 @@ class Board:
         if status=="verworfen" and not reason: raise ValueError("verworfen requires reason")
         if e["gate"] and status in ("erledigt","verworfen") and self.role(agent,e["project_id"])!="owner":
             raise PermissionError("gate entry: only owner can close")
+        self._budget_check(agent,e["project_id"],"write")
         with self.lock:
             self.db.execute("UPDATE entries SET status=?,version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
             if status in ("erledigt","verworfen"):
                 self.db.execute("UPDATE claims SET active=0 WHERE entry_id=? AND active=1",(eid,))
+            self._budget_record(agent,e["project_id"],"write")
             self._audit(agent,"status_"+status,e["project_id"],eid,reason); self._bump(); self.db.commit()
         return self.get_entry(agent,eid)
     # Claims
@@ -227,6 +347,7 @@ class Board:
             raise PermissionError("negotiation open: place a bid instead of first-responder claim")
         if e["status"] in ("erledigt","verworfen"):
             raise PermissionError("entry is closed")
+        self._budget_check(agent,e["project_id"],"write")
         now=time.time()
         with self.lock:
             try:
@@ -236,6 +357,7 @@ class Board:
                 holder=self.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(eid,)).fetchone()
                 raise PermissionError(f"already claimed by {holder[0] if holder else '?'}")
             self.db.execute("UPDATE entries SET status='geclaimt',updated_at=? WHERE id=? AND status='offen'",(now,eid))
+            self._budget_record(agent,e["project_id"],"write")
             self._audit(agent,"claim",e["project_id"],eid); self._bump(); self.db.commit()
             return cur.lastrowid
     def heartbeat(self, agent, claim_id, note="", ttl=CLAIM_TTL):
@@ -451,11 +573,12 @@ class Board:
             if not row: raise ValueError(f"entry_ref {ref} not found")
             if row[0]!=pid:
                 raise PermissionError("entry_ref belongs to another project")
+        self._budget_check(agent,pid,"chat")
         with self.lock:
             cur=self.db.execute(
                 "INSERT INTO chat_messages(project_id,author,body,entry_refs,created_at) VALUES(?,?,?,?,?)",
                 (pid,agent,body.strip(),json.dumps(refs),time.time()))
-            mid=cur.lastrowid
+            mid=cur.lastrowid; self._budget_record(agent,pid,"chat")
             self._audit(agent,"chat_post",pid,refs[0] if refs else None,
                         f"message={mid} refs={refs} {body.strip()[:160]}")
             self._bump(); self.db.commit(); return mid
@@ -486,6 +609,139 @@ class Board:
             "(body LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\') ORDER BY id DESC LIMIT ?",
             (pid,pattern,pattern,limit)).fetchall()
         return [self._chat_dict(r) for r in rows]
+    # Followup store (Slice 4, manual): agents deposit followup prompts
+    # in the folgeprompts sheet; only owner/lead approve; the target (or
+    # owner/lead) marks done with evidence. NO auto-reprompt: approval
+    # delivers nothing by itself, the target picks it up via list/brief.
+    # A followup can never approve a gate, merge, release or deploy.
+    @staticmethod
+    def _followup_dict(row):
+        d=dict(row)
+        d["expired"]=bool(d["expires_at"] and time.time()>d["expires_at"]
+                          and d["status"] in ("entwurf","freigegeben"))
+        return d
+    def _followup(self, fid):
+        row=self.db.execute("SELECT * FROM followups WHERE id=?",(fid,)).fetchone()
+        if not row: raise KeyError(f"followup {fid} not found")
+        return row
+    def followup_store(self, agent, pid, target, prompt, reason="", title="",
+                       parent_id=None, entry_ref=None, expires_at=None):
+        self._require_ack(agent,pid)
+        if not isinstance(prompt,str) or not prompt.strip():
+            raise ValueError("followup prompt required")
+        if len(prompt)>FOLLOWUP_MAX_LENGTH:
+            raise ValueError(f"followup prompt too long (max {FOLLOWUP_MAX_LENGTH} chars)")
+        if not reason or not str(reason).strip():
+            raise ValueError("followup reason required")
+        self._check_secret(title,prompt,reason)
+        target=str(target or "").strip()
+        if target!="team" and not self.can_read(target,pid):
+            raise ValueError(f"target {target!r} has no grant in this project (or use 'team')")
+        depth=0
+        if parent_id is not None:
+            parent=self._followup(parent_id)
+            if parent["project_id"]!=pid:
+                raise PermissionError("parent followup belongs to another project")
+            depth=parent["chain_depth"]+1
+            if depth>FOLLOWUP_MAX_DEPTH:
+                raise PermissionError(
+                    f"chain depth {depth} exceeds max {FOLLOWUP_MAX_DEPTH}: owner approval path required")
+        if entry_ref is not None:
+            row=self.db.execute("SELECT project_id FROM entries WHERE id=?",(entry_ref,)).fetchone()
+            if not row: raise ValueError(f"entry_ref {entry_ref} not found")
+            if row[0]!=pid: raise PermissionError("entry_ref belongs to another project")
+        if expires_at is not None and (not isinstance(expires_at,(int,float))
+                                       or isinstance(expires_at,bool)):
+            raise ValueError("expires_at must be epoch seconds")
+        normalized=" ".join(prompt.strip().lower().split())
+        dedup=hashlib.sha256(f"{target}\n{normalized}".encode()).hexdigest()
+        recent=self.db.execute(
+            "SELECT id FROM followups WHERE project_id=? AND dedup_hash=? "
+            "AND status!='verworfen' AND created_at>? ORDER BY id DESC LIMIT 1",
+            (pid,dedup,time.time()-FOLLOWUP_DEDUP_WINDOW)).fetchone()
+        if recent:
+            raise ValueError(f"duplicate followup: same target+prompt as #{recent[0]} within dedup window")
+        self._budget_check(agent,pid,"followup")
+        now=time.time()
+        with self.lock:
+            try:
+                cur=self.db.execute(
+                    "INSERT INTO followups(project_id,author,target,title,prompt,reason,"
+                    "parent_id,chain_depth,entry_ref,dedup_hash,expires_at,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid,agent,target,title.strip(),prompt.strip(),reason.strip(),
+                     parent_id,depth,entry_ref,dedup,expires_at,now,now))
+            except sqlite3.IntegrityError:
+                raise ValueError("duplicate followup: identical active followup exists")
+            fid=cur.lastrowid; self._budget_record(agent,pid,"followup")
+            self._audit(agent,"followup_store",pid,entry_ref,
+                        f"followup={fid} target={target} depth={depth} {prompt.strip()[:160]}")
+            self._bump(); self.db.commit(); return fid
+    def followup_list(self, agent, pid, status=None, target=None, limit=100):
+        self._require(agent,pid)
+        if status is not None and status not in FOLLOWUP_STATUSES:
+            raise ValueError(f"unknown followup status {status}")
+        q="SELECT * FROM followups WHERE project_id=?"; args=[pid]
+        if status: q+=" AND status=?"; args.append(status)
+        if target: q+=" AND target=?"; args.append(target)
+        q+=" ORDER BY id LIMIT ?"; args.append(max(1,min(int(limit),200)))
+        return [self._followup_dict(r) for r in self.db.execute(q,args)]
+    def followup_get(self, agent, fid):
+        f=self._followup(fid); self._require(agent,f["project_id"])
+        return self._followup_dict(f)
+    def followup_approve(self, agent, fid):
+        f=self._followup(fid); pid=f["project_id"]; self._require_ack(agent,pid)
+        if self.role(agent,pid) not in ("owner","lead"):
+            raise PermissionError("only owner/lead approve followups")
+        if agent==f["author"] and self.role(agent,pid)!="owner":
+            raise PermissionError("author cannot approve own followup (owner excepted)")
+        if f["status"]!="entwurf":
+            raise ValueError(f"followup is {f['status']}, not entwurf")
+        if f["expires_at"] and time.time()>f["expires_at"]:
+            raise ValueError("followup expired before approval")
+        with self.lock:
+            self.db.execute(
+                "UPDATE followups SET status='freigegeben',decided_by=?,decided_at=?,updated_at=? WHERE id=?",
+                (agent,time.time(),time.time(),fid))
+            self._audit(agent,"followup_approve",pid,f["entry_ref"],
+                        f"followup={fid} target={f['target']} manual delivery, no auto-reprompt")
+            self._bump(); self.db.commit()
+        return self.followup_get(agent,fid)
+    def followup_complete(self, agent, fid, evidence):
+        f=self._followup(fid); pid=f["project_id"]; self._require_ack(agent,pid)
+        if not evidence or not str(evidence).strip():
+            raise ValueError("erledigt requires evidence")
+        self._check_secret(evidence)
+        if f["status"]!="freigegeben":
+            raise ValueError(f"followup is {f['status']}, not freigegeben")
+        if agent!=f["target"] and f["target"]!="team" \
+                and self.role(agent,pid) not in ("owner","lead"):
+            raise PermissionError("only target agent or owner/lead completes a followup")
+        with self.lock:
+            self.db.execute(
+                "UPDATE followups SET status='erledigt',evidence=?,updated_at=? WHERE id=?",
+                (evidence.strip(),time.time(),fid))
+            self._audit(agent,"followup_complete",pid,f["entry_ref"],
+                        f"followup={fid} {evidence.strip()[:200]}")
+            self._bump(); self.db.commit()
+        return self.followup_get(agent,fid)
+    def followup_discard(self, agent, fid, reason=""):
+        f=self._followup(fid); pid=f["project_id"]; self._require_ack(agent,pid)
+        if not reason or not str(reason).strip():
+            raise ValueError("verworfen requires reason")
+        if agent!=f["author"] and self.role(agent,pid) not in ("owner","lead"):
+            raise PermissionError("only author or owner/lead discards a followup")
+        if f["status"] in ("erledigt","verworfen"):
+            raise ValueError(f"followup already {f['status']}")
+        with self.lock:
+            self.db.execute(
+                "UPDATE followups SET status='verworfen',decided_by=?,decided_at=?,"
+                "evidence=?,updated_at=? WHERE id=?",
+                (agent,time.time(),reason.strip(),time.time(),fid))
+            self._audit(agent,"followup_discard",pid,f["entry_ref"],
+                        f"followup={fid} {reason.strip()[:200]}")
+            self._bump(); self.db.commit()
+        return self.followup_get(agent,fid)
     # OAuth probe (Slice 2): discovery, DCR, PKCE, human consent boundary.
     # No password ever reaches an agent. Approval is only possible through
     # approve_authorization(), called by the human-facing side after login;
@@ -595,7 +851,8 @@ class Board:
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
         claims=[dict(r) for r in self.db.execute("SELECT * FROM claims WHERE agent=? AND active=1",(agent,))]
-        return {"agent":agent,"projects":[dict(r) for r in rows],"my_claims":claims,"version":self.version}
+        return {"agent":agent,"projects":[dict(r) for r in rows],"my_claims":claims,
+                "budget":self.budget_status(agent),"version":self.version}
     def audit_list(self, agent, pid, limit=100):
         self._require(agent,pid)
         return [dict(r) for r in self.db.execute(
@@ -632,6 +889,21 @@ TOOLS = {
      a,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
  "board_chat_search": lambda a,x: BOARD.chat_search(
      a,x["project_id"],x["query"],x.get("limit",CHAT_DEFAULT_LIMIT)),
+ "board_followup_store": lambda a,x: {"followup_id":BOARD.followup_store(
+     a,x["project_id"],x["target"],x["prompt"],x.get("reason",""),x.get("title",""),
+     x.get("parent_id"),x.get("entry_ref"),x.get("expires_at"))},
+ "board_followup_list": lambda a,x: BOARD.followup_list(
+     a,x["project_id"],x.get("status"),x.get("target"),x.get("limit",100)),
+ "board_followup_get": lambda a,x: BOARD.followup_get(a,x["followup_id"]),
+ "board_followup_approve": lambda a,x: BOARD.followup_approve(a,x["followup_id"]),
+ "board_followup_complete": lambda a,x: BOARD.followup_complete(
+     a,x["followup_id"],x["evidence"]),
+ "board_followup_discard": lambda a,x: BOARD.followup_discard(
+     a,x["followup_id"],x.get("reason","")),
+ "board_budget_status": lambda a,x: BOARD.budget_status(
+     a,x.get("project_id"),x.get("agent")),
+ "board_budget_set": lambda a,x: BOARD.budget_set(
+     a,x["project_id"],x["agent"],x["class"],x["daily_limit"],x.get("per_minute")),
 }
 
 def protected_resource_metadata():
@@ -653,7 +925,8 @@ def authorization_server_metadata():
 def web_ui(board):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 3, read-only Web-UI. Schreiben via MCP-Tools.</p>"]
+         "<h1>AILinux ProjectSheets</h1><p>Slice 4, read-only Web-UI. Schreiben via MCP-Tools. "
+         "Folgeprompts: manuelle Freigabe durch Owner/Lead, kein Auto-Reprompt.</p>"]
     for p in projects:
         out.append(f"<h2>{html.escape(p['name'])} ({html.escape(p['slug'])})</h2><p>{html.escape(p['goal'] or '')}</p>")
         for sheet in STANDARD_SHEETS:
@@ -674,6 +947,16 @@ def web_ui(board):
                            f"{' gate='+html.escape(e['gate']) if e['gate'] else ''}] {html.escape(e['title'])}"
                            f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}</li>")
             out.append("</ul>")
+            if sheet=="folgeprompts":
+                fus=board.db.execute(
+                    "SELECT * FROM followups WHERE project_id=? ORDER BY id",(p["id"],)).fetchall()
+                out.append(f"<h4>Folgeprompt-Speicher ({len(fus)})</h4><ul>")
+                for f in fus:
+                    out.append(f"<li>#{f['id']} [{html.escape(f['status'])}] "
+                               f"{html.escape(f['author'])} -&gt; {html.escape(f['target'])} "
+                               f"Tiefe {f['chain_depth']}: {html.escape(f['title'] or f['prompt'][:120])}"
+                               f"{' Grund: '+html.escape(f['reason']) if f['reason'] else ''}</li>")
+                out.append("</ul>")
             if sheet=="chat":
                 msgs=board.db.execute(
                     "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
@@ -686,6 +969,16 @@ def web_ui(board):
                     out.append(f"<li>#{m['id']} [{when}] {html.escape(m['author'])}: "
                                f"{html.escape(m['body'])}{html.escape(ref_text)}</li>")
                 out.append("</ul>")
+        agents=[r[0] for r in board.db.execute(
+            "SELECT agent FROM grants WHERE project_id=? ORDER BY agent",(p["id"],))]
+        out.append("<h3>Budgets heute</h3><ul>")
+        for ag in agents:
+            st=board.budget_status(ag,p["id"])
+            parts=", ".join(f"{cls} {v['used_today']}/{v['daily_limit']}"
+                            for cls,v in st["classes"].items())
+            out.append(f"<li>{html.escape(ag)}{' (owner, exempt)' if st['owner_exempt'] else ''}: "
+                       f"{html.escape(parts)}</li>")
+        out.append("</ul>")
     return "".join(out).encode()
 
 class H(BaseHTTPRequestHandler):
@@ -754,6 +1047,12 @@ class H(BaseHTTPRequestHandler):
         fn=TOOLS.get(body.get("tool"))
         if not fn: return self._j(404,{"error":"unknown tool"})
         try: self._j(200,{"result":fn(agent,body.get("arguments",{}))})
+        except BudgetExceeded as e:
+            data=json.dumps({"error":str(e),"retry_after":e.retry_after}).encode()
+            self.send_response(429)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Retry-After",str(e.retry_after))
+            self.end_headers(); self.wfile.write(data)
         except PermissionError as e: self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: self._j(400,{"error":str(e)})
     def _j(self,code,obj):

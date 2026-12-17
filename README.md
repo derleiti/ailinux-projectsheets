@@ -128,7 +128,17 @@ consent decide 302-redirects to the client callback with
 Scope decision: canonical `projectsheets`, alias `mcp` accepted and
 normalized, discovery advertises both, unknown scopes rejected.
 Token endpoint accepts form-encoded and JSON. Role from authorize is
-always `agent`.
+always `agent`. Unknown-client fix (2026-12-17, observed live: the
+Muse connect card skipped DCR and sent its issuer domain as
+`client_id`, authorize died with `unknown client_id`): a well-formed
+unknown `client_id` with a validated redirect_uri (HTTPS, no
+fragment/credentials, never an own host) is auto-provisioned at
+authorize time and audited; public clients have no secret, PKCE plus
+the human consent gate (WordPress admin proof + signed project
+selection, consent page shows client and redirect_uri) protect the
+flow, and open DCR already allowed registering the same redirect.
+DCR `client_name` is optional (RFC 7591), metadata is validated and
+echoed with `scope` and `client_id_issued_at`.
 
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
 web UI at `/`, health at `/health`), MCP via POST `/v1/mcp` with
@@ -148,7 +158,7 @@ board_auto_reprompt_pause_agent, board_auto_reprompt_run,
 board_scheduler_status (36 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest discover -v` (73 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (78 tests).
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

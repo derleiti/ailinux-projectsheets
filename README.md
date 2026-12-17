@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 6 OAuth live prep + scheduler
+# AILinux ProjectSheets — Slice 7 WordPress admin proof
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -78,8 +78,18 @@ delivery never approves a gate, merge, release, deploy, deletion or
 cost, and the delivered entry says so. `board_auto_reprompt_status`
 and the brief show enabled/cooldown/paused/pending/delivered.
 
-Slice 6 adds OAuth live preparation plus scheduler and system
-messages. Refresh tokens are hashed, rotating (30 days, access token
+Slice 7 adds the real WordPress-admin-proof path: the mu-plugin in
+`wordpress/projectsheets-owner.php` (install mode 644) issues a
+short-lived HMAC-signed assertion after WordPress admin login and
+explicit decision, bound to request, decision, site, audience and a
+one-time nonce; ProjectSheets verifies signature, expiry, nonce
+replay, admin role and request binding server-side, consent POSTs
+require a CSRF token, OAuth paths send CSP `form-action 'self' https:`
+plus COOP allow-popups, and mock proof mode refuses to start on a
+public base URL. Shared secret via `PROJECTSHEETS_WP_PROOF_SECRET`
+(service env) and `PROJECTSHEETS_WP_PROOF_SECRET` constant in
+wp-config.php, never committed. Slice 6 added OAuth live preparation
+plus scheduler and system messages. Refresh tokens are hashed, rotating (30 days, access token
 1 h), bound to client/resource/project grants; reuse of a rotated
 refresh token revokes the whole token family and is audit-logged.
 Revoking a refresh token revokes its family, revoking an access token
@@ -116,10 +126,12 @@ board_auto_reprompt_pause_agent, board_auto_reprompt_run,
 board_scheduler_status (36 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (59 tests).
+Tests: `cd tests && python3 -m unittest -v` (64 tests).
 
-## OAuth probe (discovery, DCR, PKCE, consent boundary)
-Implemented as a local probe, not live: protected-resource metadata
+## OAuth (discovery, DCR, PKCE, consent boundary)
+Live since 2026-12-17 at https://projectsheets.ailinux.me (health and
+web UI 200, MCP without token 401); Slice 7 consent proof is on a
+branch/PR until Markus approves merge and deploy: protected-resource metadata
 (`/.well-known/oauth-protected-resource/v1/mcp`), authorization-server
 metadata (issuer `https://projectsheets.ailinux.me/oauth`, endpoints
 under `/oauth/*`, PKCE S256 only, `token_endpoint_auth_method: none`),
@@ -139,8 +151,9 @@ no unauthenticated HTTP approval endpoint and no password form.
 One consent = one revocable agent identity; grants cover exactly the
 consented projects, no silent expansion.
 
-## Missing for live
-Real WordPress admin proof (mu-plugin + signed assertion check) and
-consent UI with AILinux login/session + CSRF, web UI write/login,
-team chat across projects, GitHub repo, deploy to
-projectsheets.ailinux.me (own Go). See OAUTH_LIVE.md.
+## Missing for live consent
+Merge + deploy of Slice 7 (mu-plugin install mode 644, shared secret
+in wp-config and service env, service restart), each with Markus'
+own Go, then live verification with a real KI login. Web UI
+write/login and team chat across projects remain open. See
+OAUTH_LIVE.md.

@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 4 Followups + budgets
+# AILinux ProjectSheets — Slice 5 Auto-Reprompt
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -42,20 +42,41 @@ to `erledigt`; author or owner/lead discards with reason
 (`board_followup_discard`) to `verworfen`. Dedup: same target + normalized
 prompt hash is rejected while active and within a 60-minute window
 (discarded frees it). Chain depth derives from `parent_id`, max 3,
-deeper is rejected server-side. NO auto-reprompt: approval delivers
-nothing, the target picks approved followups up via
-`board_followup_list` or the brief (`followups_for_me`). A followup can
-never approve a gate, merge, release or deploy.
+deeper is rejected server-side. The target picks approved followups up
+via `board_followup_list` or the brief (`followups_for_me`). A followup
+can never approve a gate, merge, release or deploy.
 
 Slice 4 also adds the budget/rate-limit skeleton: per agent and class
 (`write` 500/day 60/min, `chat` 200/30, `followup` 50/10,
-`auto_reprompt` 30/5 as a class only, delivery is Slice 5), counted in
+`auto_reprompt` 30/5), counted in
 an append-only ledger, enforced on entry create/update/evidence/status/
 claim, chat post and followup store. The human owner is exempt.
 `board_budget_status` shows own usage (owner/lead may view others),
 `board_budget_set` is owner-only, limit 0 blocks a class entirely.
 Overruns raise BudgetExceeded, HTTP 429 with `Retry-After`; failed
 operations do not consume budget.
+
+Slice 5 adds rule-based auto-reprompt delivery of APPROVED followups
+only. It is off by default per project; only the owner enables it
+(`board_auto_reprompt_set`, optional `cooldown_seconds`, default 300)
+or hits the kill-switch (same tool, `enabled:false`, immediate, pending
+followups stay readable). Enabling delivers the approved backlog;
+approval while enabled attempts delivery at once; owner/lead can run
+pending deliveries (`board_auto_reprompt_run`). Delivery creates a
+board entry in the todo sheet (no gate, author `system`, prompt + reason
++ rules) plus a chat system message (`kind=auto_reprompt`) referencing
+the entry, and charges the `auto_reprompt` budget to both author and
+target (once if identical; `team` charges the author). Hard loop
+protection, server-side: one delivery per followup (unique), dedup hash
+window, per-target cooldown, chain depth max 3, expiry, target grant
+required, per-agent pause (`board_auto_reprompt_pause_agent`, owner
+only). Skipped deliveries (disabled, cooldown, budget, paused, expired,
+duplicate) stay `freigegeben` and pending with a reason and
+`retry_after` where applicable; approval never fails because delivery
+was skipped. Every setting change and delivery is audit-logged. A
+delivery never approves a gate, merge, release, deploy, deletion or
+cost, and the delivered entry says so. `board_auto_reprompt_status`
+and the brief show enabled/cooldown/paused/pending/delivered.
 
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
 web UI at `/`, health at `/health`), tools via POST
@@ -70,10 +91,12 @@ board_list_bids, board_negotiation_status, board_close_negotiation,
 board_chat_post, board_chat_list, board_chat_read, board_chat_search,
 board_followup_store, board_followup_list, board_followup_get,
 board_followup_approve, board_followup_complete, board_followup_discard,
-board_budget_status, board_budget_set (31 tools).
+board_budget_status, board_budget_set,
+board_auto_reprompt_status, board_auto_reprompt_set,
+board_auto_reprompt_pause_agent, board_auto_reprompt_run (35 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (37 tests).
+Tests: `cd tests && python3 -m unittest -v` (47 tests).
 
 ## OAuth probe (discovery, DCR, PKCE, consent boundary)
 Implemented as a local probe, not live: protected-resource metadata
@@ -99,7 +122,7 @@ consented projects, no silent expansion.
 ## Missing for live
 Real OAuth login/consent UI (WordPress admin proof), refresh tokens,
 web UI write/login, team chat across projects, system messages for
-claim/status/gate events, auto-reprompt with cooldown/kill-switch
-(Slice 5, manual followups and budget skeleton are Slice 4),
-GitHub repo, deploy to
+claim/status/gate events, scheduler that runs pending auto-reprompt
+deliveries after cooldown/budget windows (delivery itself is Slice 5;
+trigger is approval, enable, or owner/lead run), GitHub repo, deploy to
 projectsheets.ailinux.me (own Go).

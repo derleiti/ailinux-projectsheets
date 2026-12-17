@@ -17,6 +17,14 @@ Update und Service-Restart brauchen je Markus' eigenes Go.
    Grants `authorization_code` + `refresh_token`).
 3. Dynamic Client Registration: `POST /oauth/register` mit exakten
    HTTPS-Redirect-URIs (Loopback-HTTP nur für Desktop), kein Client-Secret.
+   `client_name` optional (RFC 7591), Metadaten werden validiert und mit
+   `scope`/`client_id_issued_at` zurückgegeben. Überspringt ein Client
+   DCR und sendet eine unbekannte, wohlgeformte `client_id` (live
+   beobachtet 2026-12-17: Muse-Connect-Karte sendete die Issuer-Domain),
+   wird der Public Client beim Authorize für die validierte
+   Redirect-URI auto-provisioniert und auditiert; Consent-Seite zeigt
+   Client und Redirect-URI, Grants erst nach WP-Admin-Proof und
+   signierter Projektauswahl.
 4. `GET /oauth/authorize` nur mit Standard-Parametern
    (response_type/client_id/redirect_uri/scope/resource/
    code_challenge/state). Scope kanonisch `projectsheets`, Alias `mcp`

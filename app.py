@@ -1166,25 +1166,84 @@ class Board:
     # No password ever reaches an agent. Approval is only possible through
     # approve_authorization(), called by the human-facing side after login;
     # there is deliberately no unauthenticated HTTP approval endpoint.
-    def oauth_register_client(self, client_name, redirect_uris):
-        if not client_name.strip(): raise ValueError("client_name required")
-        if not redirect_uris: raise ValueError("redirect_uris required")
+    # Own hosts must never be a client redirect target (TriForce lesson).
+    _OWN_HOSTS=("projectsheets.ailinux.me","ailinux.me","api.ailinux.me",
+                "forum.ailinux.me")
+    def _check_redirect_uri(self, uri):
+        if not isinstance(uri,str) or not uri or len(uri)>2048 or \
+                any(c.isspace() or ord(c)<32 for c in uri):
+            raise ValueError("invalid redirect_uri")
+        p=urlparse(uri)
+        loopback=p.hostname in ("localhost","127.0.0.1","::1")
+        if p.fragment or p.username or p.password or not p.hostname:
+            raise ValueError("invalid redirect_uri")
+        if p.hostname in self._OWN_HOSTS:
+            raise ValueError("redirect_uri host not allowed")
+        if p.scheme!="https" and not (p.scheme=="http" and loopback):
+            raise ValueError("redirect_uri must be https (loopback http allowed)")
+        if p.scheme=="https" and "." not in p.hostname and not loopback:
+            raise ValueError("redirect_uri host not allowed")
+        return p
+    def oauth_register_client(self, client_name, redirect_uris,
+                              grant_types=None, response_types=None,
+                              token_endpoint_auth_method=None, scope=None):
+        # RFC 7591: client_name is optional. Some MCP clients omit it or
+        # send extra metadata; rejecting that breaks DCR for no gain, the
+        # consent gate (WordPress admin proof + project selection) is
+        # what protects access, not registration.
+        if not redirect_uris or not isinstance(redirect_uris,list):
+            raise ValueError("redirect_uris required")
         for uri in redirect_uris:
-            p=urlparse(uri)
-            loopback=p.hostname in ("localhost","127.0.0.1","::1")
-            if p.fragment or p.username or p.password or not p.hostname:
-                raise ValueError(f"invalid redirect_uri {uri}")
-            if p.scheme!="https" and not (p.scheme=="http" and loopback):
-                raise ValueError("redirect_uri must be https (loopback http allowed)")
+            self._check_redirect_uri(uri)
+        if grant_types is not None and \
+                not set(grant_types) <= {"authorization_code","refresh_token"}:
+            raise ValueError("unsupported grant_types")
+        if response_types is not None and \
+                not set(response_types) <= {"code"}:
+            raise ValueError("unsupported response_types")
+        if token_endpoint_auth_method not in (None,"none"):
+            raise ValueError("token_endpoint_auth_method must be none")
+        if scope:
+            scopes=scope.split()
+            if any(sc not in OAUTH_SCOPES_SUPPORTED for sc in scopes):
+                raise ValueError("scope must include "+OAUTH_SCOPE+
+                                 " (alias mcp accepted)")
+        client_name=(client_name or "").strip() or \
+            urlparse(redirect_uris[0]).hostname or "MCP client"
         client_id="ps_"+secrets.token_urlsafe(18)
+        issued=int(time.time())
         with self.lock:
             self.db.execute("INSERT INTO oauth_clients VALUES(?,?,?,?)",
-                            (client_id,client_name,json.dumps(redirect_uris),time.time()))
+                            (client_id,client_name,json.dumps(redirect_uris),issued))
             self._audit("system","oauth_client_register",detail=client_name[:120]); self.db.commit()
-        return {"client_id":client_id,"client_name":client_name,"redirect_uris":redirect_uris,
+        return {"client_id":client_id,"client_id_issued_at":issued,
+                "client_name":client_name,"redirect_uris":redirect_uris,
                 "token_endpoint_auth_method":"none",
                 "grant_types":["authorization_code","refresh_token"],
-                "response_types":["code"]}
+                "response_types":["code"],"scope":OAUTH_SCOPE}
+    def _auto_provision_client(self, client_id, redirect_uri):
+        """Unknown client_id at authorize time (observed 2026-12-17:
+        the Muse connect card skipped DCR and sent its issuer domain as
+        client_id). Public clients have no secret; PKCE plus the human
+        consent gate protect the flow, and open DCR already lets anyone
+        register the same redirect_uri, so auto-provisioning a
+        well-formed client_id for a validated redirect_uri is not a
+        downgrade. The consent page shows client and redirect_uri, and
+        no grant exists before Markus approves."""
+        if not client_id or len(client_id)>128 or \
+                not re.fullmatch(r"[A-Za-z0-9._~-]+",client_id):
+            raise PermissionError("unknown client_id")
+        p=self._check_redirect_uri(redirect_uri)
+        client_name=p.hostname or "MCP client"
+        with self.lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO oauth_clients VALUES(?,?,?,?)",
+                (client_id,client_name,json.dumps([redirect_uri]),time.time()))
+            self._audit("system","oauth_client_auto_provision",
+                        detail=f"client={client_name} redirect_host={p.hostname}")
+            self.db.commit()
+        return self.db.execute("SELECT * FROM oauth_clients WHERE client_id=?",
+                               (client_id,)).fetchone()
     def oauth_client_redirect_valid(self, client_id, redirect_uri):
         client=self.db.execute("SELECT redirect_uris FROM oauth_clients WHERE client_id=?",
                                (client_id,)).fetchone()
@@ -1197,7 +1256,8 @@ class Board:
         client-bound identity derived from client_name; project selection
         happens on the consent page by the human (no silent grants)."""
         client=self.db.execute("SELECT * FROM oauth_clients WHERE client_id=?",(client_id,)).fetchone()
-        if not client: raise PermissionError("unknown client_id")
+        if not client:
+            client=self._auto_provision_client(client_id,redirect_uri)
         if redirect_uri not in json.loads(client["redirect_uris"]):
             raise PermissionError("redirect_uri not registered (exact match required)")
         if resource!=RESOURCE_URL: raise ValueError("resource must be "+RESOURCE_URL)
@@ -1246,6 +1306,7 @@ class Board:
         return {"request_id":request_id,"status":req["status"],
                 "available_projects":available,
                 "client":client[0] if client else req["client_id"],
+                "redirect_uri":req["redirect_uri"],
                 "agent":req["agent"],"projects":projects,"role":req["role"],
                 "scope":req["scope"],"resource":req["resource"],
                 "expires_at":req["expires_at"],
@@ -1783,6 +1844,7 @@ Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.
 Grants entstehen erst mit deiner Entscheidung, nur für die gewählten Projekte.</p>
 <ul>
 <li>Client: {html.escape(d['client'])}</li>
+<li>Redirect (Code geht nur hierhin): {html.escape(d.get('redirect_uri',''))}</li>
 <li>Agent: {html.escape(d['agent'])}</li>
 <li>Rolle: {html.escape(d['role'])}</li>
 <li>Scope: {html.escape(d['scope'])}</li>
@@ -1946,7 +2008,10 @@ class H(BaseHTTPRequestHandler):
         try:
             if path=="/oauth/register":
                 return self._j(201,BOARD.oauth_register_client(
-                    body.get("client_name",""),body.get("redirect_uris",[])))
+                    body.get("client_name",""),body.get("redirect_uris",[]),
+                    body.get("grant_types"),body.get("response_types"),
+                    body.get("token_endpoint_auth_method"),
+                    body.get("scope")))
             if path=="/oauth/consent/decide":
                 BOARD.check_consent_csrf(body.get("request_id",""),
                                          body.get("csrf_token",""))

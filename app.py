@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 2. Stdlib only.
+"""AILinux ProjectSheets Slice 3. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
-first-responder claims plus negotiation/bids, minimal web UI, MCP-style
-tools over HTTP POST, and an OAuth probe (discovery, DCR, PKCE, consent
-boundary). OAuth approval is a human action; agents never see passwords.
+first-responder claims plus negotiation/bids, persistent searchable group
+chat per project with entry references, minimal web UI, MCP-style tools over
+HTTP POST, and an OAuth probe (discovery, DCR, PKCE, consent boundary).
+Chat is communication, sheets are truth: no auto-prompts are sent from chat.
+OAuth approval is a human action; agents never see passwords.
 Probe tokens are opaque, not production credentials.
 """
 import base64, hashlib, html, json, os, re, secrets, sqlite3, threading, time
@@ -23,6 +25,9 @@ PRIORITIES = {"niedrig","normal","hoch","kritisch"}
 CLAIM_TTL = 15*60
 NEGOTIATION_WINDOW = 10*60
 DECISION_RULES = {"lead", "confidence"}
+CHAT_MAX_LENGTH = 4000
+CHAT_DEFAULT_LIMIT = 50
+CHAT_MAX_LIMIT = 200
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+)", re.I)
 
 class Board:
@@ -62,6 +67,11 @@ class Board:
           role TEXT, scope TEXT, expires_at REAL, used INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS oauth_tokens(token_hash TEXT PRIMARY KEY, agent TEXT,
           client_id TEXT, scope TEXT, resource TEXT, created_at REAL, revoked INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY, project_id INT, author TEXT,
+          body TEXT, entry_refs TEXT DEFAULT '[]', kind TEXT DEFAULT 'message', created_at REAL);
+        CREATE INDEX IF NOT EXISTS chat_project_id ON chat_messages(project_id,id);
+        CREATE TRIGGER IF NOT EXISTS chat_no_update BEFORE UPDATE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS chat_no_delete BEFORE DELETE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts REAL, actor TEXT, action TEXT, project_id INT, entry_id INT, detail TEXT);
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit append-only'); END;
@@ -124,8 +134,11 @@ class Board:
             "SELECT status,COUNT(*) FROM entries WHERE project_id=? GROUP BY status",(pid,))}
         gates = [dict(r) for r in self.db.execute(
             "SELECT id,title,gate,status FROM entries WHERE project_id=? AND gate!='' AND status NOT IN ('erledigt','verworfen')",(pid,))]
+        chat = self.db.execute(
+            "SELECT COUNT(*),COALESCE(MAX(id),0) FROM chat_messages WHERE project_id=?",(pid,)).fetchone()
         return {"project":p[0],"name":p[1],"goal":p[2],"sheets":sheets,"version":self.version,
-                "entry_counts":counts,"open_gates":gates}
+                "entry_counts":counts,"open_gates":gates,
+                "chat_count":chat[0],"latest_chat_id":chat[1]}
     def ack(self, agent, pid):
         self._require(agent,pid)
         with self.lock:
@@ -166,6 +179,10 @@ class Board:
             "SELECT * FROM negotiations WHERE entry_id=? ORDER BY id DESC LIMIT 1",(eid,)).fetchone()
         d["negotiation"]=dict(neg) if neg else None
         d["bids"]=self.list_bids(agent,eid) if neg else []
+        d["chat_refs"]=[self._chat_dict(r) for r in self.db.execute(
+            "SELECT * FROM chat_messages WHERE project_id=? AND EXISTS "
+            "(SELECT 1 FROM json_each(chat_messages.entry_refs) WHERE value=?) ORDER BY id",
+            (e["project_id"],eid))]
         d["audit"]=[dict(r) for r in self.db.execute("SELECT * FROM audit WHERE entry_id=? ORDER BY id",(eid,))]
         return d
     def update_entry(self, agent, eid, fields, version):
@@ -403,6 +420,72 @@ class Board:
                     changed.append({"negotiation_id":neg["id"],"status":"entscheidung_offen","winner":None})
             if changed: self._bump(); self.db.commit()
         return changed
+    # Group chat (Slice 3): one persistent, searchable chat per project.
+    # History is append-only (DB triggers); agents never edit or delete it.
+    # Entry references must point at entries of the same project, so a chat
+    # can never leak or link foreign-project entries. No auto-prompts: a
+    # chat message never prompts an agent by itself (followups are Slice 4+).
+    @staticmethod
+    def _chat_dict(row):
+        d=dict(row); d["entry_refs"]=json.loads(d["entry_refs"] or "[]"); return d
+    @staticmethod
+    def _chat_limit(limit):
+        try: limit=int(limit)
+        except (TypeError,ValueError): raise ValueError("limit must be an integer")
+        if limit<1: raise ValueError("limit must be >= 1")
+        return min(limit,CHAT_MAX_LIMIT)
+    def chat_post(self, agent, pid, body, entry_refs=None):
+        self._require_ack(agent,pid)
+        if not isinstance(body,str) or not body.strip():
+            raise ValueError("chat body required")
+        if len(body)>CHAT_MAX_LENGTH:
+            raise ValueError(f"chat body too long (max {CHAT_MAX_LENGTH} chars)")
+        self._check_secret(body)
+        refs=[]
+        for ref in entry_refs or []:
+            if isinstance(ref,bool) or not isinstance(ref,int):
+                raise ValueError("entry_refs must be entry ids (integers)")
+            if ref not in refs: refs.append(ref)
+        for ref in refs:
+            row=self.db.execute("SELECT project_id FROM entries WHERE id=?",(ref,)).fetchone()
+            if not row: raise ValueError(f"entry_ref {ref} not found")
+            if row[0]!=pid:
+                raise PermissionError("entry_ref belongs to another project")
+        with self.lock:
+            cur=self.db.execute(
+                "INSERT INTO chat_messages(project_id,author,body,entry_refs,created_at) VALUES(?,?,?,?,?)",
+                (pid,agent,body.strip(),json.dumps(refs),time.time()))
+            mid=cur.lastrowid
+            self._audit(agent,"chat_post",pid,refs[0] if refs else None,
+                        f"message={mid} refs={refs} {body.strip()[:160]}")
+            self._bump(); self.db.commit(); return mid
+    def chat_list(self, agent, pid, limit=CHAT_DEFAULT_LIMIT, since_id=None, before_id=None):
+        self._require(agent,pid); limit=self._chat_limit(limit)
+        if since_id is not None:
+            rows=self.db.execute(
+                "SELECT * FROM chat_messages WHERE project_id=? AND id>? ORDER BY id LIMIT ?",
+                (pid,int(since_id),limit)).fetchall()
+            return [self._chat_dict(r) for r in rows]
+        if before_id is not None:
+            rows=self.db.execute(
+                "SELECT * FROM chat_messages WHERE project_id=? AND id<? ORDER BY id DESC LIMIT ?",
+                (pid,int(before_id),limit)).fetchall()
+        else:
+            rows=self.db.execute(
+                "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
+                (pid,limit)).fetchall()
+        return [self._chat_dict(r) for r in reversed(rows)]
+    def chat_search(self, agent, pid, query, limit=CHAT_DEFAULT_LIMIT):
+        self._require(agent,pid); limit=self._chat_limit(limit)
+        if not isinstance(query,str) or not query.strip():
+            raise ValueError("search query required")
+        self._check_secret(query)
+        pattern="%"+query.strip().replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
+        rows=self.db.execute(
+            "SELECT * FROM chat_messages WHERE project_id=? AND "
+            "(body LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\') ORDER BY id DESC LIMIT ?",
+            (pid,pattern,pattern,limit)).fetchall()
+        return [self._chat_dict(r) for r in rows]
     # OAuth probe (Slice 2): discovery, DCR, PKCE, human consent boundary.
     # No password ever reaches an agent. Approval is only possible through
     # approve_authorization(), called by the human-facing side after login;
@@ -541,6 +624,14 @@ TOOLS = {
  "board_negotiation_status": lambda a,x: BOARD.negotiation_status(a,x["entry_id"]),
  "board_close_negotiation": lambda a,x: BOARD.close_negotiation(
      a,x["entry_id"],x.get("winner"),x.get("reason","")),
+ "board_chat_post": lambda a,x: {"message_id":BOARD.chat_post(
+     a,x["project_id"],x["body"],x.get("entry_refs"))},
+ "board_chat_list": lambda a,x: BOARD.chat_list(
+     a,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
+ "board_chat_read": lambda a,x: BOARD.chat_list(
+     a,x["project_id"],x.get("limit",CHAT_DEFAULT_LIMIT),x.get("since_id"),x.get("before_id")),
+ "board_chat_search": lambda a,x: BOARD.chat_search(
+     a,x["project_id"],x["query"],x.get("limit",CHAT_DEFAULT_LIMIT)),
 }
 
 def protected_resource_metadata():
@@ -562,7 +653,7 @@ def authorization_server_metadata():
 def web_ui(board):
     projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1><p>Slice 2, read-only Web-UI. Schreiben via MCP-Tools.</p>"]
+         "<h1>AILinux ProjectSheets</h1><p>Slice 3, read-only Web-UI. Schreiben via MCP-Tools.</p>"]
     for p in projects:
         out.append(f"<h2>{html.escape(p['name'])} ({html.escape(p['slug'])})</h2><p>{html.escape(p['goal'] or '')}</p>")
         for sheet in STANDARD_SHEETS:
@@ -583,6 +674,18 @@ def web_ui(board):
                            f"{' gate='+html.escape(e['gate']) if e['gate'] else ''}] {html.escape(e['title'])}"
                            f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}</li>")
             out.append("</ul>")
+            if sheet=="chat":
+                msgs=board.db.execute(
+                    "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
+                    (p["id"],CHAT_MAX_LIMIT)).fetchall()
+                out.append(f"<h4>Gruppenchat ({len(msgs)} letzte Nachrichten)</h4><ul>")
+                for m in reversed(msgs):
+                    refs=json.loads(m["entry_refs"] or "[]")
+                    ref_text=(" refs:" + ",".join(f"#{r}" for r in refs)) if refs else ""
+                    when=time.strftime("%Y-%m-%d %H:%M",time.localtime(m["created_at"]))
+                    out.append(f"<li>#{m['id']} [{when}] {html.escape(m['author'])}: "
+                               f"{html.escape(m['body'])}{html.escape(ref_text)}</li>")
+                out.append("</ul>")
     return "".join(out).encode()
 
 class H(BaseHTTPRequestHandler):

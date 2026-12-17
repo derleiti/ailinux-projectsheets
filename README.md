@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 2 Negotiation + OAuth probe
+# AILinux ProjectSheets — Slice 3 Group chat
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -19,6 +19,18 @@ early). No bids = `abgelaufen`, entry returns to first-responder.
 Awarding creates the winner's claim atomically. Direct claim during
 an open negotiation is rejected server-side.
 
+Slice 3 adds one persistent group chat per project:
+`board_chat_post` (body max 4000 chars, secret-scanned, brief/ack
+required, optional `entry_refs` that must belong to the same project),
+`board_chat_list`/`board_chat_read` (chronological, `since_id`/
+`before_id` pagination, limit capped at 200) and `board_chat_search`
+(body and author, LIKE-escaped). History is append-only (DB triggers
+reject UPDATE/DELETE), every post is audited, project isolation holds
+for read, search and post, and `board_get_entry` returns the chat
+messages referencing an entry. The web UI shows the latest chat
+messages under the chat sheet. Chat is communication, sheets are
+truth: no auto-prompts are sent from chat (followups are Slice 4+).
+
 Run: `PROJECTSHEETS_DB=board.db python3 app.py` (127.0.0.1:8765,
 web UI at `/`, health at `/health`), tools via POST
 `{"tool":"board_*","arguments":{...}}` with
@@ -28,10 +40,12 @@ board_ack_brief, board_create_entry, board_list_entries,
 board_get_entry, board_update_entry, board_add_evidence,
 board_set_status, board_claim, board_heartbeat,
 board_release_claim, board_audit, board_open_negotiation, board_bid,
-board_list_bids, board_negotiation_status, board_close_negotiation.
+board_list_bids, board_negotiation_status, board_close_negotiation,
+board_chat_post, board_chat_list, board_chat_read, board_chat_search
+(23 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest -v` (19 tests).
+Tests: `cd tests && python3 -m unittest -v` (27 tests).
 
 ## OAuth probe (discovery, DCR, PKCE, consent boundary)
 Implemented as a local probe, not live: protected-resource metadata
@@ -56,6 +70,7 @@ consented projects, no silent expansion.
 
 ## Missing for live
 Real OAuth login/consent UI (WordPress admin proof), refresh tokens,
-web UI write/login, chat, followups/auto-reprompt,
+web UI write/login, team chat across projects, system messages for
+claim/status/gate events, followups/auto-reprompt (Slice 4/5),
 budgets/rate-limits, GitHub repo, deploy to
 projectsheets.ailinux.me (own Go).

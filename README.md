@@ -161,7 +161,7 @@ Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason; agents have no
 delete tool, the human owner edits/deletes everything in the web UI
 (own projects only, audit-logged).
-Tests: `cd tests && python3 -m unittest discover -v` (98 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (101 tests).
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

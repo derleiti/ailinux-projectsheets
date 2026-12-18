@@ -1542,7 +1542,8 @@ class Board:
                                new_project_name=None):
         info=self.consent_session_info(request_id, token)
         if not info:
-            raise UnauthorizedError("consent login required")
+            return self._consent_decide_repeat(
+                request_id, token, csrf_token)
         if not csrf_token or not secrets.compare_digest(
                 self.consent_session_csrf(token), str(csrf_token)):
             raise PermissionError("consent CSRF token missing or invalid")
@@ -1556,6 +1557,73 @@ class Board:
                 (hashlib.sha256(str(token).encode()).hexdigest(),))
             self.db.commit()
         return result
+    def _consent_decide_repeat(self, request_id, token, csrf_token):
+        """Idempotent resubmit of an already-decided consent form.
+
+        Live bug 2026-12-18: a double tap sent decide-session twice;
+        the first submit approved and issued a code, the second hit
+        the consumed session and stranded the browser on a raw JSON
+        401 instead of the client callback, so the code was never
+        exchanged. A repeat carrying the same (now used) consent
+        session cookie + its CSRF token, still inside the session
+        window, therefore re-issues a fresh code for the SAME
+        approved request (previous unused codes are invalidated) or
+        repeats the denial redirect. Anything else stays 401.
+        """
+        if not token:
+            raise UnauthorizedError("consent login required")
+        row=self.db.execute(
+            "SELECT user_login,wp_user_id FROM consent_sessions "
+            "WHERE session_hash=? AND request_id=? AND used=1 "
+            "AND expires_at>?",
+            (hashlib.sha256(str(token).encode()).hexdigest(), request_id,
+             time.time())).fetchone()
+        if not row:
+            raise UnauthorizedError("consent login required")
+        if not csrf_token or not secrets.compare_digest(
+                self.consent_session_csrf(token), str(csrf_token)):
+            raise PermissionError("consent CSRF token missing or invalid")
+        req=self.db.execute(
+            "SELECT status,redirect_uri,state FROM oauth_requests "
+            "WHERE request_id=?", (request_id,)).fetchone()
+        if not req:
+            raise UnauthorizedError("consent login required")
+        if req["status"]=="denied":
+            return {"status":"denied","redirect_uri":req["redirect_uri"],
+                    "state":req["state"],"error":"access_denied"}
+        if req["status"]!="approved":
+            raise UnauthorizedError("consent login required")
+        prev=self.db.execute(
+            "SELECT * FROM oauth_codes WHERE request_id=? "
+            "ORDER BY expires_at DESC LIMIT 1", (request_id,)).fetchone()
+        if not prev or prev["used"]:
+            # Code already exchanged: the client is connected, a
+            # further submit must not mint another grant.
+            raise PermissionError(
+                "consent already completed; the AI is connected")
+        code=secrets.token_urlsafe(32)
+        with self.lock:
+            self.db.execute(
+                "UPDATE oauth_codes SET used=1 WHERE request_id=? "
+                "AND used=0", (request_id,))
+            self.db.execute(
+                "INSERT INTO oauth_codes(code_hash,request_id,client_id,"
+                "redirect_uri,resource,agent,project_ids,role,scope,"
+                "expires_at,used,human_login,human_wp_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                (hashlib.sha256(code.encode()).hexdigest(), request_id,
+                 prev["client_id"], prev["redirect_uri"], prev["resource"],
+                 prev["agent"], prev["project_ids"], prev["role"],
+                 prev["scope"], time.time()+300, prev["human_login"],
+                 prev["human_wp_id"]))
+            self._audit(row[0], "oauth_consent_reissued",
+                        detail=f"agent={prev['agent']} "
+                               f"projects={prev['project_ids']}")
+            self.db.commit()
+        return {"status":"approved","code":code,
+                "redirect_uri":req["redirect_uri"],"state":req["state"],
+                "project_ids":json.loads(prev["project_ids"]),
+                "agent":prev["agent"]}
     def _owns_project(self, human, pid, human_wp_id=None):
         row=self.db.execute(
             "SELECT owner,owner_wp_id FROM projects WHERE id=?",
@@ -3082,9 +3150,12 @@ class H(BaseHTTPRequestHandler):
                     return self._web_redirect(
                         f"/?msg=Auto-Reprompt+Pause+gespeichert#project-{pid}")
                 return self._j(404,{"error":"not found"})
-        except UnauthorizedError as e: return self._j(401,{"error":str(e)})
-        except PermissionError as e: return self._j(403,{"error":str(e)})
-        except (ValueError,KeyError) as e: return self._j(400,{"error":str(e)})
+        except UnauthorizedError as e:
+            return self._browser_error(path, body, 401, str(e))
+        except PermissionError as e:
+            return self._browser_error(path, body, 403, str(e))
+        except (ValueError,KeyError) as e:
+            return self._browser_error(path, body, 400, str(e))
         if path!="/v1/mcp":
             return self._j(404,{"error":"not found"})
         token=self.headers.get("Authorization","").removeprefix("Bearer ")
@@ -3117,6 +3188,43 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
         except PermissionError as e: self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: self._j(400,{"error":str(e)})
+    def _browser_error(self,path,body,code,message):
+        """Humans get an HTML page with a way back, APIs keep JSON.
+
+        Browser form posts (consent, login, web UI) must never strand
+        the human on raw {"error": ...} JSON (live bug 2026-12-18).
+        """
+        browser = path.startswith(("/oauth/consent/","/login/","/web/",
+                                   "/logout"))
+        if not browser:
+            return self._j(code,{"error":message})
+        rid = ""
+        if isinstance(body,dict):
+            rid = str(body.get("request_id")
+                      or body.get("projectsheets_consent") or "")
+        if path.startswith("/oauth/consent/") and rid:
+            back = "/oauth/consent?" + urlencode({"request_id":rid})
+            label = "Zurück zur Anmeldung und Projektauswahl"
+        elif path.startswith("/oauth/consent/"):
+            back, label = "/login", "Zur Anmeldung"
+        else:
+            back, label = "/", "Zurück zu ProjectSheets"
+        friendly = {
+            "consent login required":
+                "Deine Anmeldung für diese Verbindungsanfrage ist "
+                "abgelaufen oder wurde schon verwendet. Bitte melde "
+                "dich erneut an und wähle dann deine Projekte.",
+            "web login required":
+                "Deine Anmeldung ist abgelaufen. Bitte melde dich "
+                "erneut an.",
+        }.get(message, message)
+        data = ("<!doctype html><meta charset=utf-8>"
+                "<title>ProjectSheets</title>"
+                "<h1>Das hat nicht geklappt</h1>"
+                f"<p>{html.escape(friendly)}</p>"
+                f'<p><a href="{html.escape(back)}">'
+                f"{html.escape(label)}</a></p>").encode()
+        return self._html(code, data)
     def _redirect(self,url):
         self.send_response(302)
         self.send_header("Location",url)

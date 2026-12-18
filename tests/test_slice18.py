@@ -227,7 +227,7 @@ class Slice18Http(unittest.TestCase):
         status, _, listed = self.jreq("POST", "/v1/mcp", {
             "jsonrpc": "2.0", "id": 2, "method": "tools/list",
             "params": {}}, auth)
-        self.assertEqual(40, len(listed["result"]["tools"]))
+        self.assertEqual(44, len(listed["result"]["tools"]))
         status, _, who = self.jreq("POST", "/v1/mcp", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "board_whoami", "arguments": {}}}, auth)

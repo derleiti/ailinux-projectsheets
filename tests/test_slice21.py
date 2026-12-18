@@ -69,7 +69,7 @@ class RootMcpAlias(unittest.TestCase):
         status, _, listed = self.rpc("/", "tools/list", {},
                                      self.token, rid=2)
         self.assertEqual(200, status)
-        self.assertEqual(40, len(listed["result"]["tools"]))
+        self.assertEqual(44, len(listed["result"]["tools"]))
         status, _, who = self.rpc(
             "/", "tools/call",
             {"name": "board_whoami", "arguments": {}},

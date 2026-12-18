@@ -91,7 +91,12 @@ MCP_INSTRUCTIONS = (
     "the human owner. Follow-up prompts never approve anything. "
     "Entries with status in_queue are assigned to the named agent and "
     "waiting; do not claim another agent's queued entry. in_arbeit "
-    "means an agent is actively working on it.")
+    "means an agent is actively working on it. For merges, deploys, "
+    "releases, deletions, costs or external messages request a "
+    "binding owner decision via board_request_approval (exact scope "
+    "incl. head SHA); no MCP tool can decide an approval, and an "
+    "approved action is only done after board_report_approval_result "
+    "with evidence.")
 
 STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
 STATUSES = {"offen","in_queue","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
@@ -107,6 +112,16 @@ FOLLOWUP_STATUSES = {"entwurf","freigegeben","erledigt","verworfen"}
 FOLLOWUP_MAX_LENGTH = 4000
 FOLLOWUP_MAX_DEPTH = 3
 FOLLOWUP_DEDUP_WINDOW = 60*60
+# Approvals (Slice 1): binding, expiring, owner-only decision on one
+# exact action. Agents request and report results via MCP; only the
+# human owner decides in the web UI. No automatic execution.
+APPROVAL_ACTION_TYPES = {"merge","deploy","release","delete","cost",
+                         "external_message","shell","other"}
+APPROVAL_STATUSES = {"pending","approved","rejected",
+                     "changes_requested","expired","completed","failed"}
+APPROVAL_DEFAULT_TTL = 48*3600
+APPROVAL_MAX_TTL = 7*24*3600
+APPROVAL_HEAD_SHA_REQUIRED = {"merge","deploy","release"}
 # Budget classes: (daily limit, per-minute rate limit) per agent.
 # Loop/fairness limits protecting free quotas, not money limits.
 # Auto-reprompt delivery (Slice 5) charges the auto_reprompt class to
@@ -332,6 +347,19 @@ class Board:
           delivered_at REAL);
         CREATE INDEX IF NOT EXISTS auto_delivery_project_target
           ON auto_deliveries(project_id,target,delivered_at);
+        CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY,
+          project_id INT, entry_ref INT, requesting_agent TEXT,
+          connection_id TEXT DEFAULT '', action_type TEXT, summary TEXT,
+          why TEXT DEFAULT '', consequence_no TEXT DEFAULT '',
+          scope TEXT DEFAULT '', head_sha TEXT DEFAULT '',
+          evidence_links TEXT DEFAULT '[]',
+          status TEXT DEFAULT 'pending', expires_at REAL,
+          decided_by TEXT DEFAULT '', decision_comment TEXT DEFAULT '',
+          decided_at REAL, completion_evidence TEXT DEFAULT '',
+          result_head_sha TEXT DEFAULT '', flagged TEXT DEFAULT '',
+          created_at REAL, updated_at REAL);
+        CREATE INDEX IF NOT EXISTS approval_project
+          ON approvals(project_id,status,id);
         CREATE TABLE IF NOT EXISTS oauth_refresh_tokens(token_hash TEXT PRIMARY KEY,
           family_id TEXT, agent TEXT, client_id TEXT, scope TEXT, resource TEXT,
           project_ids TEXT, role TEXT, created_at REAL, expires_at REAL,
@@ -548,6 +576,12 @@ class Board:
             "SELECT COUNT(*),COALESCE(MAX(id),0) FROM chat_messages WHERE project_id=?",(pid,)).fetchone()
         fu_counts = {r[0]:r[1] for r in self.db.execute(
             "SELECT status,COUNT(*) FROM followups WHERE project_id=? GROUP BY status",(pid,))}
+        self.expire_approvals()
+        ap_counts = {r[0]:r[1] for r in self.db.execute(
+            "SELECT status,COUNT(*) FROM approvals WHERE project_id=? GROUP BY status",(pid,))}
+        ap_pending = [dict(r) for r in self.db.execute(
+            "SELECT id,action_type,summary,requesting_agent,expires_at FROM approvals "
+            "WHERE project_id=? AND status='pending' ORDER BY id",(pid,))]
         fu_mine = [dict(r) for r in self.db.execute(
             "SELECT id,target,title,chain_depth,author FROM followups WHERE project_id=? "
             "AND status='freigegeben' AND target IN (?, 'team') ORDER BY id",(pid,agent))]
@@ -555,6 +589,8 @@ class Board:
                 "entry_counts":counts,"open_gates":gates,
                 "chat_count":chat[0],"latest_chat_id":chat[1],
                 "followup_counts":fu_counts,"followups_for_me":fu_mine,
+                "approval_counts":ap_counts,
+                "pending_approvals":ap_pending,
                 "auto_reprompt":self.auto_reprompt_status(agent,pid),
                 "scheduler":self.scheduler_status(),
                 "budget":self.budget_status(agent,pid)}
@@ -1198,6 +1234,214 @@ class Board:
                         f"followup={fid} {reason.strip()[:200]}")
             self._bump(); self.db.commit()
         return self.followup_get(agent,fid)
+    # Approvals (Slice 1): an agent requests a binding, expiring,
+    # owner-only decision on one exact action (merge/deploy/release/
+    # delete/cost/external message/shell/other). MCP tools only request,
+    # read and report the result with evidence; deciding is web-UI
+    # owner-only, so no agent can approve its own request. Approval
+    # binds the exact scope incl. head SHA; approved != done.
+    def _approval(self, aid):
+        row=self.db.execute("SELECT * FROM approvals WHERE id=?",(aid,)).fetchone()
+        if not row: raise KeyError(f"approval {aid} not found")
+        return row
+    def _approval_dict(self,row):
+        d=dict(row)
+        try:
+            d["evidence_links"]=json.loads(d.get("evidence_links") or "[]")
+        except (TypeError,ValueError):
+            d["evidence_links"]=[]
+        return d
+    def expire_approvals(self, now=None):
+        """Pending/approved approvals past expiry -> expired. An expired
+        approval can neither be decided nor reported completed."""
+        now=time.time() if now is None else now; expired=[]
+        with self.lock:
+            rows=self.db.execute(
+                "SELECT * FROM approvals WHERE status IN ('pending','approved') "
+                "AND expires_at IS NOT NULL AND expires_at<?",(now,)).fetchall()
+            for a in rows:
+                self.db.execute(
+                    "UPDATE approvals SET status='expired',updated_at=? WHERE id=?",
+                    (now,a["id"]))
+                self._system_message(a["project_id"],"approval",
+                    f"Approval #{a['id']} ({a['action_type']}) '{a['summary']}' "
+                    "ist abgelaufen und kann nicht mehr ausgeführt werden; "
+                    "bitte neu anfragen.",[a["entry_ref"]] if a["entry_ref"] else [],now=now)
+                self._audit("system","approval_expired",a["project_id"],
+                            a["entry_ref"],f"approval={a['id']}")
+                expired.append(a["id"])
+            if expired: self._bump(); self.db.commit()
+        return expired
+    def request_approval(self, agent, pid, action_type, summary, why="",
+                         consequence_no="", scope="", head_sha="",
+                         evidence_links=None, entry_ref=None,
+                         expires_at=None, connection_id="", now=None):
+        self._require_ack(agent,pid)
+        if action_type not in APPROVAL_ACTION_TYPES:
+            raise ValueError(f"unknown approval action_type {action_type}")
+        summary=str(summary or "").strip()
+        why=str(why or "").strip(); scope=str(scope or "").strip()
+        consequence_no=str(consequence_no or "").strip()
+        head_sha=str(head_sha or "").strip().lower()
+        if not summary or len(summary)>300:
+            raise ValueError("approval summary required (max 300 chars)")
+        if not why:
+            raise ValueError("approval why required")
+        if not scope:
+            raise ValueError("approval exact scope required "
+                             "(repo/PR/branch/head SHA or cost limit)")
+        if action_type in APPROVAL_HEAD_SHA_REQUIRED and not head_sha:
+            raise ValueError(f"approval head_sha required for {action_type}")
+        if head_sha and not re.fullmatch(r"[0-9a-f]{7,64}",head_sha):
+            raise ValueError("approval head_sha must be a hex commit SHA")
+        links=[]
+        for link in (evidence_links or []):
+            link=str(link or "").strip()
+            if not link: continue
+            if len(link)>500 or len(links)>=10:
+                raise ValueError("approval evidence_links: max 10 links, 500 chars each")
+            links.append(link)
+        self._check_secret(summary,why,consequence_no,scope,head_sha,*links)
+        if entry_ref is not None:
+            row=self.db.execute("SELECT project_id FROM entries WHERE id=?",
+                                (entry_ref,)).fetchone()
+            if not row: raise ValueError(f"entry_ref {entry_ref} not found")
+            if row[0]!=pid:
+                raise PermissionError("entry_ref belongs to another project")
+        now=time.time() if now is None else now
+        if expires_at is None:
+            expires_at=now+APPROVAL_DEFAULT_TTL
+        if not isinstance(expires_at,(int,float)) or isinstance(expires_at,bool):
+            raise ValueError("expires_at must be epoch seconds")
+        if expires_at<=now:
+            raise ValueError("approval expires_at must be in the future")
+        if expires_at>now+APPROVAL_MAX_TTL:
+            raise ValueError("approval expiry max 7 days")
+        connection_id=str(connection_id or "").strip()[:200] or \
+            self.agent_client_name(agent) or agent
+        self._budget_check(agent,pid,"write")
+        with self.lock:
+            cur=self.db.execute(
+                "INSERT INTO approvals(project_id,entry_ref,requesting_agent,"
+                "connection_id,action_type,summary,why,consequence_no,scope,"
+                "head_sha,evidence_links,status,expires_at,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                (pid,entry_ref,agent,connection_id,action_type,summary,why,
+                 consequence_no,scope,head_sha,json.dumps(links),
+                 expires_at,now,now))
+            aid=cur.lastrowid; self._budget_record(agent,pid,"write")
+            self._system_message(pid,"approval",
+                f"Approval #{aid} angefragt von {agent}: {action_type} "
+                f"'{summary}' Scope: {scope}"
+                f"{' Head: '+head_sha if head_sha else ''}. "
+                "Nur der Owner entscheidet in der Web-UI; kein MCP-Tool "
+                "kann freigeben.",[entry_ref] if entry_ref else [],now=now)
+            self._audit(agent,"approval_request",pid,entry_ref,
+                        f"approval={aid} action={action_type} scope={scope[:160]}")
+            self._bump(); self.db.commit()
+        return self.get_approval(agent,aid)
+    def list_approvals(self, agent, pid, status=None, limit=100):
+        self._require(agent,pid)
+        if status is not None and status not in APPROVAL_STATUSES:
+            raise ValueError(f"unknown approval status {status}")
+        self.expire_approvals()
+        q="SELECT * FROM approvals WHERE project_id=?"; args=[pid]
+        if status: q+=" AND status=?"; args.append(status)
+        q+=" ORDER BY id DESC LIMIT ?"
+        args.append(max(1,min(int(limit),200)))
+        return [self._approval_dict(r) for r in self.db.execute(q,args)]
+    def get_approval(self, agent, aid):
+        a=self._approval(aid); self._require(agent,a["project_id"])
+        self.expire_approvals()
+        return self._approval_dict(self._approval(aid))
+    def report_approval_result(self, agent, aid, evidence,
+                               result="completed", head_sha="", now=None):
+        a=self._approval(aid); pid=a["project_id"]
+        self._require_ack(agent,pid)
+        if result not in ("completed","failed"):
+            raise ValueError("approval result must be completed or failed")
+        if not evidence or not str(evidence).strip():
+            raise ValueError("approval result requires evidence")
+        self._check_secret(str(evidence))
+        if agent!=a["requesting_agent"] and \
+                self.role(agent,pid) not in ("owner","lead"):
+            raise PermissionError(
+                "only the requesting agent or owner/lead reports the result")
+        now=time.time() if now is None else now
+        self.expire_approvals(now)
+        a=self._approval(aid)
+        if a["status"]=="expired":
+            raise ValueError("approval expired: cannot be reported completed, re-ask")
+        if a["status"]!="approved":
+            raise ValueError(f"approval is {a['status']}, not approved")
+        head_sha=str(head_sha or "").strip().lower()
+        if a["head_sha"] and head_sha!=a["head_sha"]:
+            flag=(f"head_sha_mismatch: approved {a['head_sha']}, "
+                  f"reported {head_sha or '(missing)'}")
+            with self.lock:
+                self.db.execute(
+                    "UPDATE approvals SET flagged=?,updated_at=? WHERE id=?",
+                    (flag,now,aid))
+                self._audit(agent,"approval_result_rejected",pid,
+                            a["entry_ref"],f"approval={aid} {flag}")
+                self._bump(); self.db.commit()
+            raise ValueError(flag+"; approval stays approved but flagged, "
+                             "a changed head voids it: request a new approval")
+        self._budget_check(agent,pid,"write")
+        with self.lock:
+            self.db.execute(
+                "UPDATE approvals SET status=?,completion_evidence=?,"
+                "result_head_sha=?,flagged='',updated_at=? WHERE id=?",
+                (result,str(evidence).strip(),head_sha,now,aid))
+            self._budget_record(agent,pid,"write")
+            self._system_message(pid,"approval",
+                f"Approval #{aid} ({a['action_type']}) '{a['summary']}' "
+                f"Ergebnis: {result} von {agent}. Evidence: "
+                f"{str(evidence).strip()[:300]}",
+                [a["entry_ref"]] if a["entry_ref"] else [],now=now)
+            self._audit(agent,"approval_result",pid,a["entry_ref"],
+                        f"approval={aid} result={result} "
+                        f"{str(evidence).strip()[:200]}")
+            self._bump(); self.db.commit()
+        return self.get_approval(agent,aid)
+    def web_decide_approval(self, user, aid, decision, comment="",
+                            wp_id=None, now=None):
+        """Owner-only web decision. There is deliberately no MCP decide
+        tool, and the requesting agent identity can never decide."""
+        a=self._approval(aid); pid=a["project_id"]
+        self._require_owner(user,pid,wp_id)
+        if user==a["requesting_agent"]:
+            raise PermissionError("requesting agent cannot decide its own approval")
+        mapping={"approve":"approved","approved":"approved",
+                 "reject":"rejected","rejected":"rejected",
+                 "changes":"changes_requested",
+                 "changes_requested":"changes_requested"}
+        if decision not in mapping:
+            raise ValueError(f"unknown approval decision {decision}")
+        comment=str(comment or "").strip()
+        self._check_secret(comment)
+        now=time.time() if now is None else now
+        self.expire_approvals(now)
+        a=self._approval(aid)
+        if a["status"]=="expired":
+            raise ValueError("approval expired: cannot be decided, re-ask")
+        if a["status"]!="pending":
+            raise ValueError(f"approval is {a['status']}, not pending")
+        status=mapping[decision]
+        with self.lock:
+            self.db.execute(
+                "UPDATE approvals SET status=?,decided_by=?,"
+                "decision_comment=?,decided_at=?,updated_at=? WHERE id=?",
+                (status,user,comment,now,now,aid))
+            self._system_message(pid,"approval",
+                f"Approval #{aid} ({a['action_type']}) '{a['summary']}' "
+                f"Entscheidung: {status} von {user}"
+                f"{' Kommentar: '+comment if comment else ''}.",
+                [a["entry_ref"]] if a["entry_ref"] else [],now=now)
+            self._audit(user,"approval_decision",pid,a["entry_ref"],
+                        f"approval={aid} decision={status} {comment[:200]}")
+            self._bump(); self.db.commit()
+        return self._approval_dict(self._approval(aid))
     # Auto-reprompt (Slice 5, rule-based): delivery of APPROVED followups
     # only. Off by default per project; only the owner enables it or hits
     # the kill-switch. Delivery creates a board entry (todo sheet, no gate)
@@ -1421,6 +1665,7 @@ class Board:
         expired_claims=self.expire_claims(now)
         expired_queue=self.expire_queue(now)
         expired_negotiations=self.expire_negotiations(now)
+        expired_approvals=self.expire_approvals(now)
         delivered=[]; skipped=[]; projects=[]
         pids=[r[0] for r in self.db.execute(
             "SELECT project_id FROM auto_reprompt_settings WHERE enabled=1 ORDER BY project_id")]
@@ -1448,7 +1693,8 @@ class Board:
                 "skipped":skipped,"next_retry_after":next_retry,
                 "expired_claims":expired_claims,
                 "expired_queue":expired_queue,
-                "expired_negotiations":expired_negotiations}
+                "expired_negotiations":expired_negotiations,
+                "expired_approvals":expired_approvals}
     def start_scheduler(self, interval_seconds=SCHEDULER_DEFAULT_INTERVAL):
         if isinstance(interval_seconds,bool) or not isinstance(interval_seconds,(int,float)) \
                 or interval_seconds<=0:
@@ -2415,6 +2661,7 @@ class Board:
             self.db.execute(
                 "DELETE FROM auto_deliveries WHERE project_id=?", (pid,))
             self.db.execute("DELETE FROM followups WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM approvals WHERE project_id=?", (pid,))
             self.db.execute(
                 "DELETE FROM chat_messages WHERE project_id=?", (pid,))
             self.db.execute("DELETE FROM entries WHERE project_id=?", (pid,))
@@ -2764,7 +3011,13 @@ class Board:
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
         claims=[dict(r) for r in self.db.execute("SELECT * FROM claims WHERE agent=? AND active=1",(agent,))]
+        self.expire_approvals()
+        pending=[dict(r) for r in self.db.execute(
+            "SELECT a.id,a.project_id,a.action_type,a.summary,a.requesting_agent,a.expires_at "
+            "FROM approvals a JOIN grants g ON g.project_id=a.project_id "
+            "WHERE g.agent=? AND a.status='pending' ORDER BY a.id",(agent,))]
         return {"agent":agent,"projects":[dict(r) for r in rows],"my_claims":claims,
+                "pending_approvals":pending,
                 "budget":self.budget_status(agent),"version":self.version}
     def audit_list(self, agent, pid, limit=100):
         self._require(agent,pid)
@@ -3199,6 +3452,17 @@ def tool_dispatch(board, agent, name, x):
      "source_status": lambda: board.source_status(agent,x["project_id"]),
      "source_tree": lambda: board.source_tree(agent,x["project_id"],x.get("path",""),x.get("limit",500),x.get("offset",0)),
      "source_file": lambda: board.source_file(agent,x["project_id"],x["path"]),
+     "board_request_approval": lambda: board.request_approval(
+         agent,x["project_id"],x["action_type"],x["summary"],x.get("why",""),
+         x.get("consequence_no",""),x.get("scope",""),x.get("head_sha",""),
+         x.get("evidence_links"),x.get("entry_ref"),x.get("expires_at"),
+         x.get("connection_id","")),
+     "board_list_approvals": lambda: board.list_approvals(
+         agent,x["project_id"],x.get("status"),x.get("limit",100)),
+     "board_get_approval": lambda: board.get_approval(agent,x["approval_id"]),
+     "board_report_approval_result": lambda: board.report_approval_result(
+         agent,x["approval_id"],x["evidence"],x.get("result","completed"),
+         x.get("head_sha","")),
     }
     fn = table.get(name)
     if fn is None:
@@ -3207,6 +3471,7 @@ def tool_dispatch(board, agent, name, x):
 
 _I={"type":"integer"}; _S={"type":"string"}; _B={"type":"boolean"}
 _N={"type":"number"}; _O={"type":"object"}; _A={"type":"array","items":{"type":"integer"}}
+_AS={"type":"array","items":{"type":"string"}}
 # name -> (description, properties, required). Honest schemas for tools/list.
 TOOL_SPECS = {
  "board_whoami": ("Who am I: agent identity, granted projects, my claims, budget.", {}, []),
@@ -3249,6 +3514,10 @@ TOOL_SPECS = {
  "source_status": ("Sourcecode mirror status of a granted project: repository, branch, synced commit, README path. Read-only; sync is an owner click in the web UI.", {"project_id":_I}, ["project_id"]),
  "source_tree": ("List one directory level of the synced source mirror (read-only, capped, paginated).", {"project_id":_I,"path":_S,"limit":_I,"offset":_I}, ["project_id"]),
  "source_file": ("Read one text file from the synced source mirror (read-only, size-capped; binary/oversized reported honestly).", {"project_id":_I,"path":_S}, ["project_id","path"]),
+ "board_request_approval": ("Request a binding owner approval for one exact action (merge/deploy/release/delete/cost/external_message/shell/other; exact scope, head_sha required for merge/deploy/release, default expiry 48h). No MCP tool can decide it.", {"project_id":_I,"action_type":_S,"summary":_S,"why":_S,"consequence_no":_S,"scope":_S,"head_sha":_S,"evidence_links":_AS,"entry_ref":_I,"expires_at":_N,"connection_id":_S}, ["project_id","action_type","summary","why","scope"]),
+ "board_list_approvals": ("List approvals of a granted project, optionally by status (pending/approved/rejected/changes_requested/expired/completed/failed).", {"project_id":_I,"status":_S,"limit":_I}, ["project_id"]),
+ "board_get_approval": ("Get one approval incl. decision and expiry.", {"approval_id":_I}, ["approval_id"]),
+ "board_report_approval_result": ("Report an approved action as completed/failed with evidence; head_sha must match the approved head. Approved is not done without this report.", {"approval_id":_I,"evidence":_S,"result":_S,"head_sha":_S}, ["approval_id","evidence"]),
 }
 
 # Honest tool annotations: clients such as ChatGPT treat tools without
@@ -3262,7 +3531,8 @@ READ_ONLY_TOOLS = frozenset({
  "board_followup_list","board_followup_get",
  "board_budget_status","board_auto_reprompt_status",
  "board_scheduler_status","source_status","source_tree",
- "source_file"})
+ "source_file","board_list_approvals",
+ "board_get_approval"})
 # Writes that can discard/close/block state get destructiveHint.
 DESTRUCTIVE_TOOLS = frozenset({
  "board_set_status","board_close_negotiation",
@@ -3914,6 +4184,9 @@ UI_LABELS = {
     "blockiert": "blocked", "erledigt": "done", "verworfen": "discarded",
     "niedrig": "low", "hoch": "high", "kritisch": "critical",
     "entwurf": "draft", "freigegeben": "approved",
+    "pending": "pending", "approved": "approved",
+    "rejected": "rejected", "changes_requested": "changes requested",
+    "expired": "expired", "completed": "completed", "failed": "failed",
 }
 def _label(value):
     return UI_LABELS.get(value, value)
@@ -3972,7 +4245,8 @@ def _hidden(**kw):
 
 # Tab key -> label. Sheet tabs reuse the sheet key itself so URLs stay
 # meaningful (?tab=todo). Order = what a human checks first.
-UI_TABS = [("overview", "Overview"), ("projects", "Projects"),
+UI_TABS = [("overview", "Overview"), ("approvals", "Approvals"),
+           ("projects", "Projects"),
            ("todo", "Tasks"), ("status", "Status"),
            ("ziele", "Goals"), ("design", "Design"),
            ("implementierung", "Implementation"),
@@ -4410,6 +4684,7 @@ def _counts(board, project_ids):
     if not project_ids:
         return {"projects": 0, "open_todo": 0, "gates": 0, "hot": 0,
                 "blocked": 0, "in_queue": 0, "in_work": 0,
+                "approvals_pending": 0,
                 "sheets": {}, "latest": None}
     marks = ",".join("?" * len(project_ids))
     open_marks = ",".join("?" * len(OPEN_STATUSES))
@@ -4423,6 +4698,10 @@ def _counts(board, project_ids):
         f"SUM(status='in_arbeit'), MAX(updated_at) "
         f"FROM entries WHERE project_id IN ({marks})",
         list(OPEN_STATUSES) * 3 + list(project_ids)).fetchone()
+    approvals_pending = board.db.execute(
+        f"SELECT COUNT(*) FROM approvals WHERE project_id IN ({marks}) "
+        "AND status='pending' AND expires_at>?", 
+        list(project_ids) + [time.time()]).fetchone()[0]
     sheets = {r[0]: r[1] for r in board.db.execute(
         f"SELECT sheet,COUNT(*) FROM entries "
         f"WHERE project_id IN ({marks}) GROUP BY sheet",
@@ -4431,6 +4710,7 @@ def _counts(board, project_ids):
             "open_todo": row[0] or 0, "gates": row[1] or 0,
             "hot": row[2] or 0, "blocked": row[3] or 0,
             "in_queue": row[4] or 0, "in_work": row[5] or 0,
+            "approvals_pending": approvals_pending or 0,
             "sheets": sheets, "latest": row[6]}
 
 def _project_counts(board, pid):
@@ -4450,13 +4730,16 @@ def _tabs_nav(tab, counts, project_id):
     for key, label in UI_TABS:
         n = None
         alert = False
-        if key == "projects":
+        if key == "approvals":
+            n = counts.get("approvals_pending", 0)
+            alert = n > 0
+        elif key == "projects":
             n = counts["projects"]
         elif key == "todo":
             n, alert = counts["open_todo"], counts["gates"] > 0
         elif key in counts["sheets"]:
             n = counts["sheets"][key]
-        badge = (f'<span class="count{" alert" if alert and key == "todo" else ""}">'
+        badge = (f'<span class="count{" alert" if alert else ""}">'
                  f'{n}</span>' if n is not None else "")
         current = ' aria-current="page"' if key == tab else ""
         out.append(f'<a href="{_tab_url(key, project_id)}"{current}>'
@@ -4633,6 +4916,87 @@ def _chat_cards(board, project_ids, csrf, names):
               'Delete message</button></form></details></article>')
     return "".join(out)
 
+
+def _approval_cards(board, project_ids, csrf, names, limit=100):
+    """Approval cards: pending first with owner decision buttons.
+    Deciding is owner-only and CSRF-protected; agents only request
+    and report results via MCP."""
+    if not project_ids:
+        return '<div class="empty">No projects yet.</div>'
+    marks = ",".join("?" * len(project_ids))
+    rows = board.db.execute(
+        f"SELECT * FROM approvals WHERE project_id IN ({marks}) "
+        "ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' "
+        "THEN 1 ELSE 2 END, id DESC LIMIT ?",
+        list(project_ids) + [limit]).fetchall()
+    out = ['<section class="card"><h2>Approvals</h2>'
+           '<p class="muted small">Binding decisions on one exact '
+           'action. Only you decide here; no AI can approve its own '
+           'request. Approved is not done until the AI reports the '
+           'result with evidence.</p></section>']
+    if not rows:
+        out.append('<div class="empty">No approvals yet. '
+                   'Nothing is waiting for your decision.</div>')
+    for a in rows:
+        try:
+            links = json.loads(a["evidence_links"] or "[]")
+        except (TypeError, ValueError):
+            links = []
+        kind = ("gate" if a["status"] == "pending" else
+                "done" if a["status"] in ("approved", "completed") else
+                "blocked" if a["status"] in ("rejected", "failed",
+                                              "expired") else "open")
+        out.append(
+            f'<article class="entry{" is-gate" if a["status"] == "pending" else ""}">'
+            f'<div class="meta">{_badge("#" + str(a["id"]))}'
+            f'{_badge(a["action_type"], "high")}'
+            f'{_badge(_label(a["status"]), kind)}'
+            f'{_badge(names.get(a["project_id"], ""))}</div>'
+            f'<h3>{html.escape(a["summary"])}</h3>'
+            f'<p class="muted small">requested by '
+            f'{html.escape(a["requesting_agent"])}'
+            f'{" (" + html.escape(a["connection_id"]) + ")" if a["connection_id"] else ""}'
+            f' · expires {_fmt_ts(a["expires_at"])}'
+            f'{" · entry #" + str(a["entry_ref"]) if a["entry_ref"] else ""}</p>'
+            f'<p class="body"><strong>Why:</strong> {html.escape(a["why"])}</p>'
+            + (f'<p class="body"><strong>If no:</strong> '
+               f'{html.escape(a["consequence_no"])}</p>'
+               if a["consequence_no"] else "")
+            + f'<p class="body"><strong>Exact scope:</strong> '
+              f'{html.escape(a["scope"])}'
+              f'{"<br>Head SHA: <code>" + html.escape(a["head_sha"]) + "</code>" if a["head_sha"] else ""}</p>')
+        if links:
+            out.append('<p class="body"><strong>Evidence:</strong><br>'
+                       + "<br>".join(
+                           f'<a href="{html.escape(str(l), quote=True)}">'
+                           f'{html.escape(str(l))}</a>'
+                           if str(l).startswith(("https://", "http://"))
+                           else html.escape(str(l)) for l in links)
+                       + '</p>')
+        if a["flagged"]:
+            out.append(f'<p class="body"><strong>Flagged:</strong> '
+                       f'{html.escape(a["flagged"])}</p>')
+        if a["decided_by"]:
+            out.append(f'<p class="muted small">decided by '
+                       f'{html.escape(a["decided_by"])} '
+                       f'{_fmt_ts(a["decided_at"])}'
+                       f'{" · " + html.escape(a["decision_comment"]) if a["decision_comment"] else ""}</p>')
+        if a["completion_evidence"]:
+            out.append(f'<p class="body"><strong>Result evidence:</strong> '
+                       f'{html.escape(a["completion_evidence"])}</p>')
+        if a["status"] == "pending":
+            out.append(
+                '<form method="post" action="/web/approvals/decide">'
+                + _hidden(csrf_token=csrf, approval_id=a["id"])
+                + '<label class="field"><span>Comment (optional)</span>'
+                  '<input type="text" name="comment" maxlength="500"></label>'
+                  '<button type="submit" name="decision" value="approve">Approve</button> '
+                  '<button type="submit" name="decision" value="changes" class="ghost">Request changes</button> '
+                  '<button type="submit" name="decision" value="reject" class="danger">Reject</button>'
+                  '</form>')
+        out.append('</article>')
+    return "".join(out)
+
 def web_ui(board, user=None, csrf="", message="", wp_id=None,
            tab="overview", project_id=None, q="", theme=None):
     # Slice 13 rule stays: anonymous sees no projects at all; a
@@ -4679,6 +5043,8 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
              counts["blocked"] > 0),
             (counts["in_queue"], "In queue (assigned)", "todo", False),
             (counts["in_work"], "In work", "todo", False),
+            (counts.get("approvals_pending", 0), "Approvals pending",
+             "approvals", counts.get("approvals_pending", 0) > 0),
         ]
         out.append('<div class="stats">')
         for num, label, target, hot in stats:
@@ -4697,18 +5063,22 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                 extra=f" AND gate!='' AND status IN ({open_marks})",
                 params=OPEN_STATUSES, limit=8)
             out.append('<section class="card"><h2>Needs your '
-                       'decision</h2><p class="muted small">Open '
-                       'gates only you can close — merges, deploys '
-                       'and decisions wait here.</p></section>')
+                       'decision</h2><p class="muted small">Pending '
+                       'approvals first, then open gates only you '
+                       'can close.</p></section>')
+            if counts.get("approvals_pending", 0):
+                out.append(_approval_cards(board, scope_ids, csrf,
+                                           names, limit=8))
             shown_ids = {e["id"] for e in gates}
             if gates:
                 out.extend(_entry_card(board, e, csrf,
                                        names.get(e["project_id"], ""))
                            for e in gates)
             else:
-                out.append('<div class="empty">No open gates. '
-                           'Nothing is waiting for your decision.'
-                           '</div>')
+                if not counts.get("approvals_pending", 0):
+                    out.append('<div class="empty">No open gates. '
+                               'Nothing is waiting for your decision.'
+                               '</div>')
             hot = _entries_query(
                 board, scope_ids,
                 extra=(f" AND gate='' AND priority IN "
@@ -4763,6 +5133,12 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                        'below.</div>')
             out.append(_import_and_new_project(csrf))
             out.append(connect_ai_ui())
+
+    elif tab == "approvals":
+        out.append(_project_chips(projects, tab,
+                                  selected["id"] if selected else None))
+        board.expire_approvals()
+        out.append(_approval_cards(board, scope_ids, csrf, names))
 
     elif tab == "projects":
         out.append('<section class="card"><h2>Projects</h2>'
@@ -5435,6 +5811,14 @@ class H(BaseHTTPRequestHandler):
                         wp_id=wp_id)
                     return self._web_redirect(
                         f"/?msg=Auto-reprompt+saved#project-{pid}")
+                if path=="/web/approvals/decide":
+                    r=BOARD.web_decide_approval(
+                        user,int(body.get("approval_id") or 0),
+                        body.get("decision",""),body.get("comment",""),
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?tab=approvals&msg=Approval+{r['status']}"
+                        f"#project-{r['project_id']}")
                 if path=="/web/import/github":
                     result=BOARD.github_import(
                         user,body.get("github_username",""),wp_id=wp_id)

@@ -124,7 +124,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
         self.assertIn("nova-oauth", page)
         self.assertIn("&lt;b&gt;Nova&lt;/b&gt;", page)
         self.assertNotIn('type="password"', page)
-        self.assertIn("Mit AILinux-Konto anmelden", page)  # decision after WP login
+        self.assertIn("Über login.ailinux.me anmelden", page)  # decision after WP login
         self.assertIn("csrf_token", page)
         # wrong proof rejected, no code
         with self.assertRaises(PermissionError):

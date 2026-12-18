@@ -172,3 +172,22 @@ Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
   `/oauth/` von der globalen `form-action 'self'` ausnehmen, und der
   ailinux.me-Vhost muss `projectsheets_login=` wie
   `projectsheets_consent=` behandeln, sonst blockiert Chrome still.
+
+## Slice 12 Login-Portal login.ailinux.me
+
+- Web-Login (`GET /login`) und MCP-Consent führen primär über
+  `https://login.ailinux.me` (Anmelden, Konto erstellen via
+  `tab=register`, Google). Registrierung ist invite-only
+  (fail-closed, Beta-/Invite-Code), nicht offen.
+- Das Portal synchronisiert danach die WordPress-Session
+  (One-Time-Browser-Code, Zweck `wordpress`) und leitet auf die
+  signierte WP-Admin-Proof-Seite auf ailinux.me weiter. Erst der
+  Proof erzeugt ProjectSheets-Session bzw. Consent-Entscheidung.
+  Kein Passwort und kein AILinux-Token erreicht ProjectSheets/KI.
+- Consent-Auswahl geht über `POST /oauth/consent/login-start`
+  (CSRF-geprüft) durchs Portal; Direkt-WordPress bleibt Fallback.
+- CSP `form-action` exakt um `https://login.ailinux.me` erweitert
+  (App + projectsheets-Vhost), sonst blockiert Chrome die Kette.
+- Grenze: Schreiben/Consent bleiben WP-Admin-/Projekt-Owner-Gate.
+  Ein neu erstelltes Nicht-Admin-Konto kann sich anmelden, aber noch
+  keine eigenen Projekte schreiben (Multi-Tenant = eigener Slice).

@@ -35,7 +35,7 @@ class Slice7WordPressProof(unittest.TestCase):
 
     def test_valid_assertion_approves_and_tokens(self):
         page = consent_ui(self.b, self.req["request_id"]).decode()
-        self.assertIn("projectsheets_consent=", page)
+        self.assertIn("/oauth/consent/login-start", page)
         self.assertIn("csrf_token", page)
         self.assertNotIn('type="password"', page)
         approved = self.b.oauth_approve_with_proof(

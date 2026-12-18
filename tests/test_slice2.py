@@ -101,7 +101,10 @@ class Slice2(unittest.TestCase):
         asm = authorization_server_metadata()
         self.assertEqual(ISSUER_URL, asm["issuer"])
         self.assertEqual(["S256"], asm["code_challenge_methods_supported"])
-        self.assertEqual(["none"], asm["token_endpoint_auth_methods_supported"])
+        # Slice 18: confidential clients (Mistral/Grok) may use a secret.
+        self.assertEqual(["none", "client_secret_post",
+                          "client_secret_basic"],
+                         asm["token_endpoint_auth_methods_supported"])
         self.assertTrue(asm["authorization_endpoint"].startswith(ISSUER_URL + "/"))
 
     def test_oauth_dcr_pkce_consent_exchange_revoke(self):

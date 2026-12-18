@@ -161,7 +161,7 @@ Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason; agents have no
 delete tool, the human owner edits/deletes everything in the web UI
 (own projects only, audit-logged).
-Tests: `cd tests && python3 -m unittest discover -v` (114 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (123 tests).
 
 Slice 15 (consent resubmit cookieless): the decide-session success
 response clears the consent cookie, so a resubmit arriving after it
@@ -198,6 +198,33 @@ archived/fork, import time). Re-import matches by stored GitHub
 repo id/URL and updates the entry instead of duplicating; manually
 created projects are adopted without overwriting name/goal. The
 import creates no AI grants.
+
+Slice 18 (multi-LLM onboarding): ChatGPT, Grok, Muse, Mistral and
+generic MCP clients onboard through the same consent. Measured gaps
+closed: CORS preflight for the known LLM browser origins (exact
+allowlist, foreign origins get no grant; OPTIONS answered 501
+before), `/.well-known/openid-configuration` alias, DCR for
+confidential clients (`client_secret_post`/`client_secret_basic`,
+secret returned once, only its hash stored, verified at token and
+revocation endpoints), missing/foreign scope and resource handling
+(missing or bare-origin resource and unknown scopes normalize to
+the one issued scope/resource; a foreign resource is rejected),
+loopback redirect URIs match port-agnostically (RFC 8252), GET
+/v1/mcp without a token returns the OAuth challenge instead of a
+bare 405, OAuth-shaped token errors (`invalid_grant` /
+`invalid_client`), `iss` on authorization responses, explicit
+`client_id_metadata_document_supported: false` so Claude falls
+back to DCR, protocol versions 2026-07-28/2025-11-25 plus
+`server/discover`. Consent and web UI name the account assignment
+(grant belongs to the signed-in AILinux account and the named AI
+client, callback host shown for checking); the grant list shows
+which client stands behind each agent identity, revocable per
+grant. The web UI has a "Connect your AI" section with the exact
+MCP URL `https://projectsheets.ailinux.me/v1/mcp` and per-client
+steps. Honest status: the Muse connection is verified live,
+ChatGPT consent is proven with the full connect pending, Grok /
+Muse / Mistral are simulated in tests and marked untested until a
+real connect with Markus's account proves them.
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

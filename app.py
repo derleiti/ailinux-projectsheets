@@ -29,6 +29,12 @@ import base64, hashlib, hmac, html, json, os, re, secrets, shutil, sqlite3, subp
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode, quote
+from datetime import datetime, timezone
+try:
+    from zoneinfo import ZoneInfo
+    BERLIN_TZ = ZoneInfo("Europe/Berlin")
+except Exception:  # pragma: no cover - tzdata missing
+    BERLIN_TZ = timezone.utc
 
 BASE_URL = os.environ.get("PROJECTSHEETS_BASE_URL", "https://projectsheets.ailinux.me").rstrip("/")
 RESOURCE_URL = BASE_URL + "/v1/mcp"
@@ -3340,26 +3346,143 @@ def redirect_origin(uri):
 # no JavaScript, no external assets, so the strict CSP stays as is).
 # Every page shares one inline stylesheet. Tabs are plain links with
 # query parameters (?tab=todo&project=1), deep-linkable and testable.
+# Theme system (Slice 24): Light / Dark / System plus curated
+# palettes. Random only ever picks another curated palette, never
+# raw random colors, so contrast stays guaranteed (pinned by tests:
+# text, muted, links, accent and badge pairs all >= 4.5:1).
+THEME_MODES = ("system", "light", "dark")
+THEME_COOKIE = "ps_theme"
+THEME_CSRF_COOKIE = "ps_theme_csrf"
+THEME_MAX_AGE = 365 * 24 * 3600
+_SEMANTIC_LIGHT = {"gate": "#7a3e00", "gate-bg": "#fff2df",
+    "crit": "#8f1616", "crit-bg": "#fde8e8", "high": "#7a3e00",
+    "high-bg": "#fff2df", "ok": "#0f5c26", "ok-bg": "#e4f4e8",
+    "info": "#174a7c", "info-bg": "#e3eefb", "radius": "14px",
+    "shadow": "0 1px 3px rgba(16,32,48,.10)"}
+_SEMANTIC_DARK = {"gate": "#ffcf87", "gate-bg": "#3a2c12",
+    "crit": "#ffb3b3", "crit-bg": "#3d1717", "high": "#ffcf87",
+    "high-bg": "#3a2c12", "ok": "#9fe3ae", "ok-bg": "#17351f",
+    "info": "#b9d6f5", "info-bg": "#1b3350", "radius": "14px",
+    "shadow": "none"}
+def _pal(label, light, dark):
+    keys = ("bg surface surface2 text muted border accent accent2 "
+            "on-accent on-accent2 top1 top2").split()
+    return {"label": label,
+            "light": dict(zip(keys, light.split())),
+            "dark": dict(zip(keys, dark.split()))}
+THEME_PALETTES = {
+ "ailinux": _pal("AILinux Teal",
+   "#eef1f6 #ffffff #f6f8fb #17202b #526276 #cbd6e2 #0b6e6e #0a4f7c #ffffff #ffffff #0a2e4a #0b6e6e",
+   "#0e141c #17212e #1d2938 #e8eef5 #a7b6c6 #2c3c4f #2bb3a3 #5aa9e6 #06231f #07182b #07182b #0b4f4a"),
+ "ocean": _pal("Ocean Blue",
+   "#eaf3fb #ffffff #eef6fd #10243a #425b73 #bfd4ea #075e9e #0b4f7c #ffffff #ffffff #06345e #075e9e",
+   "#081726 #10253c #163350 #e6f2fc #a9c3da #294a68 #38b6e8 #7cc4ff #04263a #06233f #04101f #0a3d66"),
+ "violet": _pal("Violet",
+   "#f3eefb #ffffff #f7f2fd #241536 #5b4a73 #d8cbed #6d28a8 #8a1c7c #ffffff #ffffff #2d1454 #6d28a8",
+   "#160f24 #221737 #2d1f47 #f1eafd #c4b5dd #423064 #b78cff #f0a6e0 #24103f #38102f #12081f #3d1a66"),
+ "forest": _pal("Forest",
+   "#edf5ec #ffffff #f0f7ef #16281a #465c4a #c4d8c6 #1e6b34 #7a4a00 #ffffff #ffffff #123d22 #1e6b34",
+   "#0c1a10 #15271a #1c3322 #eaf5ec #a9c8ae #2c4a33 #5fce7d #d9b45c #0a2a14 #332200 #07150b #174d28"),
+ "sunset": _pal("Sunset",
+   "#fdf0e6 #ffffff #fdf4ec #331a0d #6b4a38 #eccdb8 #9a3b00 #8a1c1c #ffffff #ffffff #571f00 #9a3b00",
+   "#211109 #331a0d #422414 #fdeedd #dcb79e #5c3a22 #ff9a4d #ffc46b #381a00 #382300 #1a0d05 #6b2d00"),
+ "rose": _pal("Rose",
+   "#fdeef3 #ffffff #fdf2f6 #33131f #6e4453 #eec7d4 #a4134d #6d28a8 #ffffff #ffffff #57082a #a4134d",
+   "#220d16 #331522 #421d2e #fdeaf1 #dfaec0 #5c2c40 #ff7aa8 #c9a7ff #3a0a1e #24103f #18060f #6b1236"),
+ "slate": _pal("Slate",
+   "#eceff3 #ffffff #f3f5f8 #1c2530 #4c5a6a #cbd3dd #334155 #0f4c81 #ffffff #ffffff #111827 #334155",
+   "#0d1117 #171e28 #1f2937 #e6edf3 #a8b6c4 #303c4c #94a3b8 #7cc4ff #111827 #06233f #05080d #1f2937"),
+ "citrus": _pal("Citrus",
+   "#f4f7e6 #ffffff #f7faee #26300f #55613c #d3ddb4 #4d6300 #0b6e6e #ffffff #ffffff #2f3d00 #4d6300",
+   "#161c08 #222b10 #2c3816 #f2f7df #c2cf9a #42502a #b5d94e #5fd3c6 #263300 #06302a #0e1404 #374d00"),
+}
+DEFAULT_THEME = ("system", "ailinux")
+def parse_theme(value):
+    """Cookie/form value -> (mode, palette); invalid -> default."""
+    mode, _, palette = str(value or "").partition(":")
+    if mode not in THEME_MODES:
+        mode = DEFAULT_THEME[0]
+    if palette not in THEME_PALETTES:
+        palette = DEFAULT_THEME[1]
+    return mode, palette
+def theme_cookie_value(mode, palette):
+    mode, palette = parse_theme(f"{mode}:{palette}")
+    return f"{mode}:{palette}"
+def random_palette(current):
+    """Another curated palette, never the current one."""
+    choices = [k for k in THEME_PALETTES if k != current]
+    return secrets.choice(choices)
+def validate_return_to(value):
+    """Internal return path only; anything else falls back to /."""
+    value = str(value or "")
+    if (len(value) > 500 or not value.startswith("/")
+            or value.startswith("//") or "\\" in value
+            or any(ord(c) < 32 for c in value)):
+        return "/"
+    parsed = urlparse(value)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    if parsed.path not in ("/", "/index.html", "/login",
+                           "/oauth/consent", "/web/source"):
+        return "/"
+    return parsed.path + (("?" + parsed.query) if parsed.query else "")
+def theme_csrf_token(board, cookie_value):
+    return hmac.new(board._consent_secret().encode(),
+                    ("theme-csrf:" + str(cookie_value)).encode(),
+                    hashlib.sha256).hexdigest()
+def _theme_vars(palette, scheme):
+    merged = dict(_SEMANTIC_LIGHT if scheme == "light"
+                  else _SEMANTIC_DARK)
+    merged.update(THEME_PALETTES[palette][scheme])
+    return "".join(f"--{k}:{v};" for k, v in merged.items())
+def theme_css(mode, palette):
+    mode, palette = parse_theme(f"{mode}:{palette}")
+    if mode == "dark":
+        return (":root{color-scheme:dark;"
+                + _theme_vars(palette, "dark") + "}")
+    light = (":root{color-scheme:"
+             + ("light dark" if mode == "system" else "light") + ";"
+             + _theme_vars(palette, "light") + "}")
+    if mode == "system":
+        light += ("@media (prefers-color-scheme:dark){:root{"
+                  + _theme_vars(palette, "dark") + "}}")
+    return light
+def _theme_form(theme, return_to, in_header=True):
+    mode, palette = parse_theme(f"{theme[0]}:{theme[1]}")
+    csrf = theme[2]
+    modes = "".join(
+        f'<option value="{m}"{" selected" if m == mode else ""}>'
+        f'{m.capitalize()}</option>' for m in THEME_MODES)
+    palettes = "".join(
+        f'<option value="{k}"{" selected" if k == palette else ""}>'
+        f'{html.escape(v["label"])}</option>'
+        for k, v in THEME_PALETTES.items())
+    form = (
+        '<form class="theme-form" method="post" action="/theme" '
+        'aria-label="Theme">'
+        f'<input type="hidden" name="csrf_token" '
+        f'value="{html.escape(csrf, quote=True)}">'
+        f'<input type="hidden" name="return_to" '
+        f'value="{html.escape(validate_return_to(return_to), quote=True)}">'
+        f'<label>Mode <select name="mode">{modes}</select></label>'
+        f'<label>Colors <select name="palette">{palettes}</select></label>'
+        '<button type="submit" name="action" value="apply">Apply</button>'
+        '<button type="submit" name="action" value="random">'
+        '&#127922; Random colors</button></form>')
+    if not in_header:
+        return form
+    label = THEME_PALETTES[palette]["label"]
+    return (f'<details class="themebox"><summary>Theme: '
+            f'{mode.capitalize()} &middot; {html.escape(label)}'
+            f'</summary>{form}</details>')
 UI_CSS = """
-:root{--bg:#eef1f6;--surface:#fff;--surface2:#f6f8fb;--text:#17202b;
---muted:#5b6b7d;--border:#d7dee8;--accent:#0b6e6e;--accent2:#0a4f7c;
---on-accent:#fff;--gate:#8a4b00;--gate-bg:#fff2df;--crit:#9c1c1c;
---crit-bg:#fde8e8;--high:#8a4b00;--high-bg:#fff2df;--ok:#146c2e;
---ok-bg:#e4f4e8;--info-bg:#e3eefb;--info:#174a7c;--radius:14px;
---shadow:0 1px 3px rgba(16,32,48,.10)}
-@media (prefers-color-scheme:dark){:root{--bg:#0e141c;--surface:#17212e;
---surface2:#1d2938;--text:#e8eef5;--muted:#a7b6c6;--border:#2c3c4f;
---accent:#2bb3a3;--accent2:#5aa9e6;--on-accent:#06231f;--gate:#ffcf87;
---gate-bg:#3a2c12;--crit:#ffb3b3;--crit-bg:#3d1717;--high:#ffcf87;
---high-bg:#3a2c12;--ok:#9fe3ae;--ok-bg:#17351f;--info-bg:#1b3350;
---info:#b9d6f5;--shadow:none}}
 *{box-sizing:border-box}
 body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;
 background:var(--bg);color:var(--text);line-height:1.5;overflow-wrap:anywhere}
 a{color:var(--accent2)}a:focus-visible,button:focus-visible,
 input:focus-visible,select:focus-visible,textarea:focus-visible,
 summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.topbar{background:linear-gradient(120deg,#0a2e4a,#0b6e6e);color:#fff;
+.topbar{background:linear-gradient(120deg,var(--top1),var(--top2));color:#fff;
 padding:14px 20px}
 .topbar-in{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;
 gap:10px 18px;align-items:center;justify-content:space-between}
@@ -3456,7 +3579,7 @@ label.check{display:block;padding:10px 6px}
 .chips a{text-decoration:none;border:1px solid var(--border);
 background:var(--surface);color:var(--text);border-radius:999px;
 padding:8px 14px;min-height:40px;display:inline-flex;align-items:center}
-.chips a[aria-current="true"]{background:var(--accent2);color:#fff;
+.chips a[aria-current="true"]{background:var(--accent2);color:var(--on-accent2);
 border-color:var(--accent2)}
 ul.plain{list-style:none;padding:0;margin:0}
 ul.plain li{padding:10px 0;border-bottom:1px solid var(--border)}
@@ -3464,23 +3587,32 @@ ul.plain li:last-child{border-bottom:none}
 .empty{border:1px dashed var(--border);border-radius:12px;padding:18px;
 color:var(--muted);background:var(--surface);margin-bottom:14px}
 footer{color:var(--muted);font-size:13px;text-align:center;padding:20px}
-@media (max-width:720px){.tabs{flex-wrap:nowrap;overflow-x:auto;
-scrollbar-width:thin}.wrap{padding:12px 10px 40px}
+@media (max-width:720px){.tabs{flex-wrap:wrap;overflow-x:visible}
+.tabs a{padding:8px 11px;font-size:14.5px}.wrap{padding:12px 10px 40px}
 .brand h1{font-size:18px}.stat .num{font-size:24px}
 button,.btn{width:auto}input[type=text],select,textarea{max-width:none}}
+.themebox{position:relative}.themebox summary{color:#fff;font-weight:700;background:rgba(255,255,255,.16);border-radius:999px;padding:7px 14px;min-height:40px;display:inline-flex;align-items:center}
+.theme-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-top:10px}.theme-form label{font-size:13px;font-weight:700}
+.theme-form select{width:auto;min-height:42px;padding:7px 9px;font-size:15px}.theme-form button{min-height:42px;margin:0}
+.topbar .theme-form{background:var(--surface);color:var(--text);border-radius:12px;padding:12px;box-shadow:var(--shadow)}
 """
 
-def _page_head(title):
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=utf-8>"
+def _page_head(title, theme=None):
+    _t = theme or (*DEFAULT_THEME, "")
+    mode, palette = parse_theme(f"{_t[0]}:{_t[1]}")
+    return ("<!doctype html><html lang=\"en\" "
+            f'data-theme-mode="{mode}" data-theme-palette="{palette}">'
+            "<head><meta charset=utf-8>"
             "<meta name=\"viewport\" content=\"width=device-width, "
             "initial-scale=1\">"
             f"<title>{html.escape(title)}</title>"
-            f"<style>{UI_CSS}</style></head>")
+            f"<style>{theme_css(mode, palette)}{UI_CSS}</style></head>")
 
 # Consent keeps its exact flow/fields; only the shared styling applies.
 CONSENT_HEAD = _page_head("ProjectSheets Consent")
 
-def _shell(title, body, user=None, csrf=""):
+def _shell(title, body, user=None, csrf="", theme=None,
+           return_to="/"):
     """Branded page frame: header, signed-in user, sign-out."""
     if user:
         userbox = (f'<span class="userchip">Signed in as '
@@ -3491,26 +3623,32 @@ def _shell(title, body, user=None, csrf=""):
                    '<button type="submit">Sign out</button></form>')
     else:
         userbox = '<a class="btn ghost" href="/login">Sign in</a>'
-    return (_page_head(title)
+    theme = theme or (*DEFAULT_THEME, "")
+    return (_page_head(title, theme)
             + '<body><header class="topbar"><div class="topbar-in">'
             '<a class="brand" href="/"><span class="brand-mark" '
             'aria-hidden="true">&#9670;</span><span>'
             '<h1>AILinux ProjectSheets</h1>'
             '<small>Projects, tasks and AI teamwork at a glance</small>'
             '</span></a>'
-            f'<div class="userbox">{userbox}</div>'
+            f'<div class="userbox">'
+            f'{_theme_form(theme, return_to)}{userbox}</div>'
             '</div></header>'
             f'<main class="wrap">{body}</main>'
             '<footer>AILinux ProjectSheets &middot; stay ahead, '
             'stay ailinux</footer></body></html>')
 
-def _error_page(title, heading, message, back="/", label="Back to ProjectSheets"):
+def _error_page(title, heading, message, back="/",
+                label="Back to ProjectSheets", theme=None,
+                return_to="/"):
     body = (f'<section class="card"><h2>{html.escape(heading)}</h2>'
             f'<p>{html.escape(message)}</p>'
             f'<p><a class="btn" href="{html.escape(back, quote=True)}">'
             f'{html.escape(label)}</a></p></section>')
-    return _shell(title, body).encode()
-def consent_ui(board, request_id, consent_info=None, consent_token=""):
+    return _shell(title, body, theme=theme,
+                  return_to=return_to).encode()
+def consent_ui(board, request_id, consent_info=None, consent_token="",
+               theme=None):
     """Human consent page, Slice 13 order: login first, then choose.
 
     Unauthenticated: client/agent/role/scope only, NO project names or
@@ -3521,7 +3659,10 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
-        return _error_page("ProjectSheets Consent", "Consent", str(e))
+        return _error_page("ProjectSheets Consent", "Consent", str(e),
+                           theme=theme,
+                           return_to="/oauth/consent?"
+                           + urlencode({"request_id": request_id}))
     csrf=board.consent_csrf_token(request_id)
     active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
     if active and consent_info:
@@ -3594,9 +3735,11 @@ with your AILinux account (registration may require an invite code).
 The same WordPress user controls the web UI and the AI grants. There
 is no password field here, and the AI never sees a password.</p>
 {form}</section>"""
-    return _shell("ProjectSheets Consent", body).encode()
+    return _shell("ProjectSheets Consent", body, theme=theme,
+                  return_to="/oauth/consent?"
+                  + urlencode({"request_id": request_id})).encode()
 
-def login_ui(board):
+def login_ui(board, theme=None):
     """Owner login page. No password form: the button goes to the
     AILinux WordPress proof page, which returns a signed assertion
     bound to this one-time challenge (purpose projectsheets_web_login)."""
@@ -3605,7 +3748,8 @@ def login_ui(board):
     except PermissionError as e:
         return _error_page("ProjectSheets Login",
                            "AILinux ProjectSheets — Login", str(e),
-                           label="Back to the board")
+                           label="Back to the board", theme=theme,
+                           return_to="/login")
     proof_params=[("projectsheets_login",start["challenge"]),
                   ("projectsheets_csrf",start["csrf_token"])]
     portal=html.escape(login_portal_url(board,proof_params))
@@ -3626,7 +3770,8 @@ and write your own projects; every write needs a session plus a
 CSRF token.</p>
 {form}
 <p><a href="/">Back to the board</a></p></section>"""
-    return _shell("ProjectSheets Login", body).encode()
+    return _shell("ProjectSheets Login", body, theme=theme,
+                  return_to="/login").encode()
 
 UI_LABELS = {
     "ziele": "Goals", "status": "Status", "todo": "Tasks",
@@ -3679,9 +3824,12 @@ registration and PKCE are supported.</li>
 
 
 def _fmt_ts(ts):
+    # Web UI shows Europe/Berlin (CET/CEST); DB and MCP keep epoch.
     if not ts:
         return "-"
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    return datetime.fromtimestamp(
+        ts, timezone.utc).astimezone(BERLIN_TZ).strftime(
+            "%Y-%m-%d %H:%M %Z")
 
 def _hidden(**kw):
     return "".join(
@@ -3963,7 +4111,8 @@ def source_section_ui(board, p, csrf, hidden=None):
     out.append("</section>")
     return "".join(out)
 
-def source_browse_ui(board, user, pid, path="", wp_id=None):
+def source_browse_ui(board, user, pid, path="", wp_id=None,
+                     theme=None, csrf=""):
     """Read-only source browser page: tree or file with line
     numbers. Owner only; anonymous users never reach this."""
     result = board.web_source_browse(user, pid, path, wp_id=wp_id)
@@ -4025,7 +4174,9 @@ def source_browse_ui(board, user, pid, path="", wp_id=None):
             out.append(f"<pre>{html.escape(numbered)}</pre>")
     out.append("</section>")
     return _shell(f"Source code · {project['name']}",
-                  "".join(out), user=user).encode()
+                  "".join(out), user=user, csrf=csrf, theme=theme,
+                  return_to="/web/source?" + urlencode(
+                      {"project_id": pid, "path": path})).encode()
 
 def _grants_section(board, p, csrf, paused):
     pid = p["id"]
@@ -4339,7 +4490,7 @@ def _chat_cards(board, project_ids, csrf, names):
     return "".join(out)
 
 def web_ui(board, user=None, csrf="", message="", wp_id=None,
-           tab="overview", project_id=None, q=""):
+           tab="overview", project_id=None, q="", theme=None):
     # Slice 13 rule stays: anonymous sees no projects at all; a
     # logged-in AILinux user sees and edits/deletes only their own.
     # Slice 23 only reorganizes the rendering into tabs and cards.
@@ -4364,7 +4515,8 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
             'No projects are shown before you sign in.</p>'
             '<p><a class="btn" href="/login">Sign in</a></p></section>')
         out.append(connect_ai_ui())
-        return _shell("ProjectSheets", "".join(out)).encode()
+        return _shell("ProjectSheets", "".join(out),
+                      theme=theme).encode()
 
     out.append(_tabs_nav(tab, counts,
                          selected["id"] if selected else None))
@@ -4402,6 +4554,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                        'decision</h2><p class="muted small">Open '
                        'gates only you can close — merges, deploys '
                        'and decisions wait here.</p></section>')
+            shown_ids = {e["id"] for e in gates}
             if gates:
                 out.extend(_entry_card(board, e, csrf,
                                        names.get(e["project_id"], ""))
@@ -4416,6 +4569,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                        f"('hoch','kritisch') AND status IN "
                        f"({open_marks})"),
                 params=OPEN_STATUSES, limit=8)
+            shown_ids.update(e["id"] for e in hot)
             if hot:
                 out.append('<section class="card"><h2>High '
                            'priority</h2></section>')
@@ -4423,10 +4577,11 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                                        names.get(e["project_id"], ""))
                            for e in hot)
             marks = ",".join("?" * len(scope_ids))
-            latest = board.db.execute(
+            latest = [e for e in board.db.execute(
                 f"SELECT * FROM entries WHERE project_id IN ({marks}) "
                 "ORDER BY COALESCE(updated_at, created_at) DESC, "
-                "id DESC LIMIT 5", list(scope_ids)).fetchall()
+                "id DESC LIMIT 25", list(scope_ids)).fetchall()
+                if e["id"] not in shown_ids][:5]
             if latest:
                 out.append('<section class="card"><h2>Latest '
                            'activity</h2><p class="muted small">'
@@ -4570,9 +4725,24 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
             out.append(_project_settings(board, focus, csrf))
             out.append(source_section_ui(board, focus, csrf))
         out.append(_import_and_new_project(csrf))
+        out.append('<section class="card"><h2>Theme</h2>'
+                   '<p class="muted small">Light, dark or system, '
+                   'plus curated color palettes. Random colors '
+                   'only picks another curated, readable palette. '
+                   'Your choice is stored in a cookie on this '
+                   'device.</p>'
+                   + _theme_form(theme or (*DEFAULT_THEME, ""),
+                                 "/?tab=settings", in_header=False)
+                   + '</section>')
 
+    params = {"tab": tab}
+    if selected:
+        params["project"] = selected["id"]
+    if q:
+        params["q"] = q
     return _shell("ProjectSheets", "".join(out),
-                  user=user, csrf=csrf).encode()
+                  user=user, csrf=csrf, theme=theme,
+                  return_to="/?" + urlencode(params)).encode()
 
 def _append_query(url, params):
     sep="&" if "?" in url else "?"
@@ -4632,15 +4802,47 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Cache-Control","no-store")
+    def _theme(self):
+        """(mode, palette, csrf) from cookies; mints the CSRF
+        double-submit cookie on first visit. Theme cookie holds
+        only mode:palette, no tracking, no secrets."""
+        if getattr(self, "_theme_ctx", None):
+            return self._theme_ctx
+        mode, palette = parse_theme(self._cookie_value(THEME_COOKIE))
+        csrf_cookie = self._cookie_value(THEME_CSRF_COOKIE)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", csrf_cookie or ""):
+            csrf_cookie = secrets.token_urlsafe(32)
+            secure = "; Secure" if BASE_URL.startswith("https://") else ""
+            self._theme_set_cookie = (
+                f"{THEME_CSRF_COOKIE}={csrf_cookie}; Path=/; HttpOnly; "
+                f"SameSite=Lax; Max-Age={THEME_MAX_AGE}{secure}")
+        self._theme_csrf_cookie = csrf_cookie
+        self._theme_ctx = (mode, palette,
+                           theme_csrf_token(BOARD, csrf_cookie))
+        return self._theme_ctx
+    def _send_theme_cookie(self):
+        pending = getattr(self, "_theme_set_cookie", None)
+        if pending:
+            self.send_header("Set-Cookie", pending)
+            self._theme_set_cookie = None
+    def _theme_cookie(self, mode, palette):
+        secure = "; Secure" if BASE_URL.startswith("https://") else ""
+        return (f"{THEME_COOKIE}={theme_cookie_value(mode, palette)}; "
+                f"Path=/; SameSite=Lax; Max-Age={THEME_MAX_AGE}{secure}")
     def _html(self,code,data):
+        self._theme()
         self.send_response(code)
         self.send_header("Content-Type","text/html; charset=utf-8")
+        self._send_theme_cookie()
         self._web_headers(); self.end_headers(); self.wfile.write(data)
     def _web_redirect(self,url,cookie=None):
+        # No theme-cookie minting here: a redirect that sets the
+        # session cookie must not gain a second Set-Cookie header.
         self.send_response(303)
         self.send_header("Location",url)
         if cookie:
             self.send_header("Set-Cookie",cookie)
+        self._send_theme_cookie()
         self._web_headers(); self.end_headers()
     def _session_cookie(self,token,max_age=WEB_SESSION_TTL):
         secure="; Secure" if BASE_URL.startswith("https://") else ""
@@ -4682,13 +4884,13 @@ class H(BaseHTTPRequestHandler):
                         wp_id=info.get("wp_user_id") if info else None,
                         tab=q.get("tab","overview")[:40],
                         project_id=project_id,
-                        q=q.get("q","")[:120])
+                        q=q.get("q","")[:120], theme=self._theme())
             self._html(200,data)
         elif path=="/login":
             if BOARD.web_session_user(self._session_token()):
                 self._web_redirect("/")
             else:
-                self._html(200,login_ui(BOARD))
+                self._html(200,login_ui(BOARD, theme=self._theme()))
         elif path=="/health":
             self._j(200,{"ok":True,"version":BOARD.version})
         elif path in ("/.well-known/oauth-protected-resource",
@@ -4705,7 +4907,8 @@ class H(BaseHTTPRequestHandler):
             ctoken=self._cookie_value("ps_consent")
             cinfo=BOARD.consent_session_info(q.get("request_id",""),ctoken)
             data=consent_ui(BOARD,q.get("request_id",""),
-                            consent_info=cinfo,consent_token=ctoken)
+                            consent_info=cinfo,consent_token=ctoken,
+                            theme=self._theme())
             try:
                 origin=redirect_origin(BOARD.oauth_consent_details(
                     q.get("request_id",""))["redirect_uri"])
@@ -4713,6 +4916,7 @@ class H(BaseHTTPRequestHandler):
                 origin=""
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
+            self._send_theme_cookie()
             self._oauth_headers(origin); self.end_headers()
             self.wfile.write(data)
         elif path=="/oauth/authorize":
@@ -4777,16 +4981,20 @@ class H(BaseHTTPRequestHandler):
                 try:
                     data=source_browse_ui(
                         BOARD,info["user"],int(q.get("project_id") or 0),
-                        q.get("path",""),wp_id=info.get("wp_user_id"))
+                        q.get("path",""),wp_id=info.get("wp_user_id"),
+                        theme=self._theme(),
+                        csrf=BOARD.web_csrf_token(
+                            self._session_token()))
                     self._html(200,data)
                 except PermissionError as e:
                     self._html(403,_error_page(
                         "ProjectSheets", "Forbidden", str(e),
-                        label="Back"))
+                        label="Back", theme=self._theme()))
                 except (ValueError,KeyError) as e:
                     self._html(400,_error_page(
                         "ProjectSheets", "Source code",
-                        str(e).strip("'"), label="Back"))
+                        str(e).strip("'"), label="Back",
+                        theme=self._theme()))
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         length=int(self.headers.get("Content-Length",0) or 0)
@@ -4974,6 +5182,19 @@ class H(BaseHTTPRequestHandler):
                 BOARD.web_logout(self._session_token())
                 return self._web_redirect(
                     "/",cookie=self._session_cookie("",max_age=0))
+            if path=="/theme":
+                _mode,_palette,expected=self._theme()
+                if not secrets.compare_digest(
+                        expected, str(body.get("csrf_token",""))):
+                    raise PermissionError(
+                        "theme CSRF token missing or invalid")
+                mode,palette=parse_theme(
+                    f"{body.get('mode','')}:{body.get('palette','')}")
+                if body.get("action")=="random":
+                    palette=random_palette(_palette)
+                return self._web_redirect(
+                    validate_return_to(body.get("return_to","/")),
+                    cookie=self._theme_cookie(mode,palette))
             if path.startswith("/web/"):
                 user,wp_id=self._require_web_session(body)
                 confirm=str(body.get("confirm","")).lower() in ("1","true","yes","on")
@@ -5142,7 +5363,7 @@ class H(BaseHTTPRequestHandler):
         the human on raw {"error": ...} JSON (live bug 2026-12-18).
         """
         browser = path.startswith(("/oauth/consent/","/login/","/web/",
-                                   "/logout"))
+                                   "/logout","/theme"))
         if not browser:
             return self._j(code,{"error":message})
         rid = ""
@@ -5165,7 +5386,8 @@ class H(BaseHTTPRequestHandler):
                 "Your sign-in has expired. Please sign in again.",
         }.get(message, message)
         data = _error_page("ProjectSheets", "That did not work",
-                           friendly, back=back, label=label)
+                           friendly, back=back, label=label,
+                           theme=self._theme(), return_to=back)
         return self._html(code, data)
     def _redirect(self,url):
         self.send_response(302)

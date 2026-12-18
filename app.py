@@ -39,7 +39,41 @@ OAUTH_SCOPE = "projectsheets"
 # generic MCP connect cards default to it. Stored scope is normalized
 # to the canonical value; unknown scopes are rejected.
 OAUTH_SCOPES_SUPPORTED = [OAUTH_SCOPE, "mcp"]
-MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+# Slice 18 multi-LLM onboarding: browser origins of the hosted LLM
+# clients that may call the MCP/OAuth endpoints cross-origin. Narrow
+# allowlist, exact origins only, never "*": the bearer token and the
+# human consent gate stay the actual protection, CORS only decides
+# which web apps may read the responses in a browser.
+CORS_ALLOWED_ORIGINS = {
+    "https://chatgpt.com", "https://claude.ai", "https://grok.com",
+    "https://x.ai", "https://chat.mistral.ai",
+    "https://callback.mistral.ai", "https://console.mistral.ai",
+    "https://agent.meta.ai", "https://gemini.google.com",
+    "https://www.perplexity.ai",
+}
+TOKEN_AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18",
+                         "2025-03-26", "2024-11-05"]
+MCP_DEFAULT_PROTOCOL = "2025-06-18"
+
+def normalize_resource(resource):
+    """Canonical resource indicator, or None for a foreign one.
+
+    Clients differ: some omit resource (older MCP clients, Grok's
+    manual form), some send the bare origin. The token audience is
+    always our MCP endpoint, so missing/origin variants normalize to
+    it; a genuinely foreign resource is still rejected."""
+    r = (resource or "").strip()
+    if r in ("", RESOURCE_URL, BASE_URL, BASE_URL + "/",
+             RESOURCE_URL + "/"):
+        return RESOURCE_URL
+    return None
+
+def normalize_scope(scope):
+    """Canonical scope. Missing scope defaults to the only scope we
+    issue; unknown scopes (openid, mcp:tools, ...) are dropped, not
+    granted, and the DCR/token responses state the issued scope."""
+    return OAUTH_SCOPE
 MCP_SERVER_INFO = {"name": "ailinux-projectsheets", "version": "0.13.0"}
 MCP_INSTRUCTIONS = (
     "AILinux ProjectSheets: shared project board for humans and AIs. "
@@ -252,7 +286,11 @@ class Board:
                               ("projects","github_repo_id","INT"),
                               ("projects","github_url","TEXT"),
                               ("projects","github_entry_id","INT"),
-                              ("projects","github_manual","INT DEFAULT 0")):
+                              ("projects","github_manual","INT DEFAULT 0"),
+                              ("oauth_clients","client_secret_hash",
+                               "TEXT DEFAULT ''"),
+                              ("oauth_clients","token_auth_method",
+                               "TEXT DEFAULT 'none'")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -1235,43 +1273,92 @@ class Board:
         if p.scheme=="https" and "." not in p.hostname and not loopback:
             raise ValueError("redirect_uri host not allowed")
         return p
+    @staticmethod
+    def _redirect_uri_matches(registered, uri):
+        """Exact match, except loopback ports (RFC 8252): native MCP
+        clients (Claude Code, VS Code, Grok CLI) register a loopback
+        redirect and listen on a random port per run."""
+        if registered == uri:
+            return True
+        a, b = urlparse(registered or ""), urlparse(uri or "")
+        loop = ("localhost", "127.0.0.1", "::1")
+        return (a.hostname in loop and b.hostname in loop
+                and a.scheme == b.scheme and a.hostname == b.hostname
+                and a.path == b.path and a.query == b.query
+                and not b.fragment and not b.username and not b.password)
     def oauth_register_client(self, client_name, redirect_uris,
                               grant_types=None, response_types=None,
                               token_endpoint_auth_method=None, scope=None):
         # RFC 7591: client_name is optional. Some MCP clients omit it or
         # send extra metadata; rejecting that breaks DCR for no gain, the
-        # consent gate (WordPress admin proof + project selection) is
-        # what protects access, not registration.
+        # consent gate (AILinux login + project selection) is what
+        # protects access, not registration. Slice 18: hosted clients
+        # differ in what they ask for (Mistral/Grok may register as
+        # confidential clients with a secret, others send scopes we do
+        # not issue); accept and state exactly what was issued instead
+        # of failing the whole onboarding.
         if not redirect_uris or not isinstance(redirect_uris,list):
             raise ValueError("redirect_uris required")
         for uri in redirect_uris:
             self._check_redirect_uri(uri)
-        if grant_types is not None and \
-                not set(grant_types) <= {"authorization_code","refresh_token"}:
+        grants = [g for g in (grant_types or
+                              ["authorization_code","refresh_token"])
+                  if g in ("authorization_code","refresh_token")]
+        if "authorization_code" not in grants:
             raise ValueError("unsupported grant_types")
-        if response_types is not None and \
-                not set(response_types) <= {"code"}:
+        responses = [r for r in (response_types or ["code"]) if r == "code"]
+        if not responses:
             raise ValueError("unsupported response_types")
-        if token_endpoint_auth_method not in (None,"none"):
-            raise ValueError("token_endpoint_auth_method must be none")
-        if scope:
-            scopes=scope.split()
-            if any(sc not in OAUTH_SCOPES_SUPPORTED for sc in scopes):
-                raise ValueError("scope must include "+OAUTH_SCOPE+
-                                 " (alias mcp accepted)")
-        client_name=(client_name or "").strip() or \
+        auth_method = token_endpoint_auth_method or "none"
+        if auth_method not in TOKEN_AUTH_METHODS:
+            raise ValueError("unsupported token_endpoint_auth_method")
+        client_name = re.sub(r"[\x00-\x1f\x7f]", "",
+                             (client_name or "")).strip()[:120] or \
             urlparse(redirect_uris[0]).hostname or "MCP client"
-        client_id="ps_"+secrets.token_urlsafe(18)
-        issued=int(time.time())
+        client_id = "ps_" + secrets.token_urlsafe(18)
+        issued = int(time.time())
+        secret = ""
+        secret_hash = ""
+        if auth_method != "none":
+            secret = "pscs_" + secrets.token_urlsafe(32)
+            secret_hash = hashlib.sha256(secret.encode()).hexdigest()
         with self.lock:
-            self.db.execute("INSERT INTO oauth_clients VALUES(?,?,?,?)",
-                            (client_id,client_name,json.dumps(redirect_uris),issued))
-            self._audit("system","oauth_client_register",detail=client_name[:120]); self.db.commit()
-        return {"client_id":client_id,"client_id_issued_at":issued,
-                "client_name":client_name,"redirect_uris":redirect_uris,
-                "token_endpoint_auth_method":"none",
-                "grant_types":["authorization_code","refresh_token"],
-                "response_types":["code"],"scope":OAUTH_SCOPE}
+            self.db.execute(
+                "INSERT INTO oauth_clients(client_id,client_name,"
+                "redirect_uris,created_at,client_secret_hash,"
+                "token_auth_method) VALUES(?,?,?,?,?,?)",
+                (client_id, client_name, json.dumps(redirect_uris), issued,
+                 secret_hash, auth_method))
+            self._audit("system", "oauth_client_register",
+                        detail=client_name[:120])
+            self.db.commit()
+        result = {"client_id": client_id, "client_id_issued_at": issued,
+                  "client_name": client_name,
+                  "redirect_uris": redirect_uris,
+                  "token_endpoint_auth_method": auth_method,
+                  "grant_types": grants, "response_types": responses,
+                  "scope": normalize_scope(scope)}
+        if secret:
+            # Returned exactly once, only the hash is stored.
+            result["client_secret"] = secret
+            result["client_secret_expires_at"] = 0
+        return result
+    def _verify_client_auth(self, client_id, client_secret=None):
+        """Confidential clients must prove their secret at the token
+        and revocation endpoints; public clients (auth method none)
+        rely on PKCE plus the consent gate, as before."""
+        row = self.db.execute(
+            "SELECT client_secret_hash FROM oauth_clients "
+            "WHERE client_id=?", (client_id,)).fetchone()
+        if not row:
+            raise PermissionError("invalid_client: unknown client_id")
+        stored = row[0] or ""
+        if stored:
+            given = hashlib.sha256(
+                (client_secret or "").encode()).hexdigest()
+            if not secrets.compare_digest(given, stored):
+                raise PermissionError(
+                    "invalid_client: client authentication failed")
     def _auto_provision_client(self, client_id, redirect_uri):
         """Unknown client_id at authorize time (observed 2026-12-17:
         the Muse connect card skipped DCR and sent its issuer domain as
@@ -1288,7 +1375,8 @@ class Board:
         client_name=p.hostname or "MCP client"
         with self.lock:
             self.db.execute(
-                "INSERT OR IGNORE INTO oauth_clients VALUES(?,?,?,?)",
+                "INSERT OR IGNORE INTO oauth_clients(client_id,"
+                "client_name,redirect_uris,created_at) VALUES(?,?,?,?)",
                 (client_id,client_name,json.dumps([redirect_uri]),time.time()))
             self._audit("system","oauth_client_auto_provision",
                         detail=f"client={client_name} redirect_host={p.hostname}")
@@ -1298,7 +1386,9 @@ class Board:
     def oauth_client_redirect_valid(self, client_id, redirect_uri):
         client=self.db.execute("SELECT redirect_uris FROM oauth_clients WHERE client_id=?",
                                (client_id,)).fetchone()
-        return bool(client) and redirect_uri in json.loads(client[0])
+        return bool(client) and any(
+            self._redirect_uri_matches(r, redirect_uri)
+            for r in json.loads(client[0]))
     def oauth_create_request(self, client_id, redirect_uri, scope, resource,
                              code_challenge, code_challenge_method, state,
                              agent=None, project_ids=None, role="agent"):
@@ -1309,13 +1399,17 @@ class Board:
         client=self.db.execute("SELECT * FROM oauth_clients WHERE client_id=?",(client_id,)).fetchone()
         if not client:
             client=self._auto_provision_client(client_id,redirect_uri)
-        if redirect_uri not in json.loads(client["redirect_uris"]):
+        if not any(self._redirect_uri_matches(r, redirect_uri)
+                   for r in json.loads(client["redirect_uris"])):
             raise PermissionError("redirect_uri not registered (exact match required)")
-        if resource!=RESOURCE_URL: raise ValueError("resource must be "+RESOURCE_URL)
-        scopes=(scope or "").split()
-        if not scopes or any(sc not in OAUTH_SCOPES_SUPPORTED for sc in scopes):
-            raise ValueError("scope must include "+OAUTH_SCOPE+" (alias mcp accepted)")
-        scope=OAUTH_SCOPE
+        resource=normalize_resource(resource)
+        if resource is None:
+            raise ValueError("resource must be "+RESOURCE_URL)
+        scope=normalize_scope(scope)
+        # Some clients omit the method; a 43-char challenge is S256
+        # by construction. Explicit plain stays rejected.
+        if not code_challenge_method and code_challenge:
+            code_challenge_method="S256"
         if code_challenge_method!="S256" or not code_challenge:
             raise ValueError("PKCE S256 code_challenge required")
         if role not in ("agent","lead","reviewer"): raise ValueError("unknown role")
@@ -1770,12 +1864,17 @@ class Board:
             self._bump(); self.db.commit()
         return {"status":"approved","code":code,"redirect_uri":req["redirect_uri"],
                 "state":req["state"],"project_ids":selected,"agent":agent}
-    def oauth_exchange_code(self, code, client_id, redirect_uri, code_verifier, resource):
+    def oauth_exchange_code(self, code, client_id, redirect_uri, code_verifier, resource,
+                            client_secret=None):
+        self._verify_client_auth(client_id, client_secret)
         row=self.db.execute("SELECT * FROM oauth_codes WHERE code_hash=?",
                             (hashlib.sha256((code or "").encode()).hexdigest(),)).fetchone()
         if not row or row["used"]: raise PermissionError("invalid or used authorization code")
         if time.time()>row["expires_at"]: raise PermissionError("authorization code expired")
-        if client_id!=row["client_id"] or redirect_uri!=row["redirect_uri"] or resource!=row["resource"]:
+        resource=normalize_resource(resource)
+        if client_id!=row["client_id"] or \
+                not self._redirect_uri_matches(row["redirect_uri"], redirect_uri) or \
+                resource!=row["resource"]:
             raise PermissionError("client/redirect/resource mismatch")
         req=self.db.execute("SELECT code_challenge FROM oauth_requests WHERE request_id=?",
                             (row["request_id"],)).fetchone()
@@ -1835,9 +1934,11 @@ class Board:
                 "token_type":"Bearer","expires_in":ACCESS_TOKEN_TTL,
                 "refresh_expires_in":REFRESH_TOKEN_TTL,
                 "scope":scope,"resource":resource,"agent":agent}
-    def oauth_refresh_token(self, refresh_token, client_id, resource=None, now=None):
+    def oauth_refresh_token(self, refresh_token, client_id, resource=None, now=None,
+                            client_secret=None):
         """Rotate a refresh token. Reuse of a rotated token revokes the
         whole token family (theft signal), server-side."""
+        self._verify_client_auth(client_id, client_secret)
         now=time.time() if now is None else now
         digest=hashlib.sha256((refresh_token or "").encode()).hexdigest()
         with self.lock:
@@ -1863,7 +1964,7 @@ class Board:
             if now>row["expires_at"]: raise PermissionError("refresh token expired")
             if client_id!=row["client_id"]:
                 raise PermissionError("client mismatch")
-            if resource and resource!=row["resource"]:
+            if resource and normalize_resource(resource)!=row["resource"]:
                 raise PermissionError("resource mismatch")
             result=self._oauth_issue_tokens_locked(
                 row["agent"],row["client_id"],row["scope"],row["resource"],
@@ -1877,7 +1978,9 @@ class Board:
                         detail=f"client={row['client_id']} role={row['role']}")
             self.db.commit()
         return result
-    def oauth_revoke_token(self, token):
+    def oauth_revoke_token(self, token, client_id=None, client_secret=None):
+        if client_id:
+            self._verify_client_auth(client_id, client_secret)
         digest=hashlib.sha256((token or "").encode()).hexdigest()
         with self.lock:
             cur=self.db.execute(
@@ -2421,6 +2524,21 @@ class Board:
                                 wp_id=None):
         self._require_owner(user, pid, wp_id)
         return self.auto_reprompt_pause_agent(user, pid, agent, paused)
+    def agent_client_name(self, agent):
+        """Client name (ChatGPT, Grok, ...) behind an agent identity,
+        from its newest OAuth token; "" for legacy/manual grants."""
+        row = self.db.execute(
+            "SELECT c.client_name FROM oauth_tokens t "
+            "JOIN oauth_clients c ON c.client_id=t.client_id "
+            "WHERE t.agent=? ORDER BY t.created_at DESC LIMIT 1",
+            (agent,)).fetchone()
+        if not row:
+            row = self.db.execute(
+                "SELECT c.client_name FROM oauth_refresh_tokens t "
+                "JOIN oauth_clients c ON c.client_id=t.client_id "
+                "WHERE t.agent=? ORDER BY t.created_at DESC LIMIT 1",
+                (agent,)).fetchone()
+        return row[0] if row else ""
     def overview(self, agent):
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
@@ -2581,19 +2699,22 @@ def mcp_handle(board, agent, payload):
         return 200, _rpc_error(rid,-32602,"params must be an object")
     if method.startswith("notifications/"):
         return 202, None
-    if method == "initialize":
+    if method in ("initialize", "server/discover"):
         requested = params.get("protocolVersion")
         version = requested if requested in MCP_PROTOCOL_VERSIONS \
-            else MCP_PROTOCOL_VERSIONS[0]
+            else MCP_DEFAULT_PROTOCOL
         return 200, _rpc_result(rid, {
             "protocolVersion": version,
+            "supportedVersions": MCP_PROTOCOL_VERSIONS,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": MCP_SERVER_INFO,
-            "instructions": MCP_INSTRUCTIONS})
+            "instructions": MCP_INSTRUCTIONS,
+            "resultType": "complete"})
     if method == "ping":
         return 200, _rpc_result(rid, {})
     if method == "tools/list":
-        return 200, _rpc_result(rid, {"tools": mcp_tools_list()})
+        return 200, _rpc_result(rid, {"tools": mcp_tools_list(),
+                                      "resultType": "complete"})
     if method == "tools/call":
         name = params.get("name"); arguments = params.get("arguments") or {}
         if name not in TOOL_SPECS:
@@ -2622,7 +2743,10 @@ TOOLS = {name: (lambda a, x, _n=name: tool_dispatch(BOARD, a, _n, x))
 
 def protected_resource_metadata():
     return {"resource":RESOURCE_URL,"authorization_servers":[ISSUER_URL],
-            "scopes_supported":OAUTH_SCOPES_SUPPORTED,"bearer_methods_supported":["header"]}
+            "scopes_supported":OAUTH_SCOPES_SUPPORTED,
+            "bearer_methods_supported":["header"],
+            "resource_name":"AILinux ProjectSheets",
+            "resource_documentation":BASE_URL}
 
 def authorization_server_metadata():
     return {"issuer":ISSUER_URL,
@@ -2633,7 +2757,15 @@ def authorization_server_metadata():
             "response_types_supported":["code"],
             "grant_types_supported":["authorization_code","refresh_token"],
             "code_challenge_methods_supported":["S256"],
-            "token_endpoint_auth_methods_supported":["none"],
+            "token_endpoint_auth_methods_supported":list(TOKEN_AUTH_METHODS),
+            "revocation_endpoint_auth_methods_supported":
+                list(TOKEN_AUTH_METHODS),
+            "authorization_response_iss_parameter_supported":True,
+            # Explicit false: Claude then falls back to DCR instead of
+            # trying a Client ID Metadata Document we do not resolve.
+            "client_id_metadata_document_supported":False,
+            "ui_locales_supported":["en"],
+            "service_documentation":BASE_URL,
             "scopes_supported":OAUTH_SCOPES_SUPPORTED}
 
 def login_portal_url(board, proof_params, tab=None):
@@ -2748,7 +2880,9 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
             for pr in own) or "<p>You do not have any projects of your own yet.</p>"
         scsrf=board.consent_session_csrf(consent_token)
         sproof=board.consent_repeat_proof(request_id, consent_token)
-        form=f"""<p>Signed in as {html.escape(user)}. Choose your own
+        form=f"""<p>Signed in as {html.escape(user)}. The grant will
+belong to your AILinux account <strong>{html.escape(user)}</strong>
+and to the AI client named above. Choose your own
 projects for this AI (at least one, or create a new one — no
 selection, no grant):</p>
 <form method="post" action="/oauth/consent/decide-session">
@@ -2770,7 +2904,9 @@ maxlength="120" placeholder="Project name"></label>
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
 <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
 <p>Sign in with your AILinux account first, then choose your own
-projects. No projects are shown before you sign in.</p>
+projects. No projects are shown before you sign in. The grant will
+belong to the AILinux account you sign in with, and only to the
+projects you select afterwards.</p>
 <button type="submit" name="tab" value="login">Sign in via login.ailinux.me</button>
 <button type="submit" name="tab" value="register">Create an account</button>
 <button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Directly via WordPress (fallback)</button>
@@ -2790,8 +2926,10 @@ One consent = one revocable agent identity, no silent expansion.
 Grants are created only by your decision, and only for the projects
 of your own that you select.</p>
 <ul>
-<li>Client: {html.escape(d['client'])}</li>
+<li>AI client: {html.escape(d['client'])}</li>
 <li>Redirect (the code goes only here): {html.escape(d.get('redirect_uri',''))}</li>
+<li>Callback host: {html.escape(urlparse(d.get('redirect_uri','')).hostname or '')}
+— check this matches the AI you are connecting</li>
 <li>Agent: {html.escape(d['agent'])}</li>
 <li>Role: {html.escape(d['role'])}</li>
 <li>Scope: {html.escape(d['scope'])}</li>
@@ -2853,6 +2991,38 @@ def _options(values, current):
         f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>'
         f'{html.escape(_label(v))}</option>' for v in values)
 
+def connect_ai_ui():
+    """Onboarding help (English): exact MCP URL and per-client steps.
+    Honest labels: only the Muse connection is verified live;
+    ChatGPT consent is proven but the full connect is pending, the
+    others are simulated in tests, not yet proven with a real
+    account, so they are marked untested."""
+    return f"""<h2>Connect your AI</h2>
+<p>MCP server URL (exact, including the path):
+<code>{html.escape(RESOURCE_URL)}</code></p>
+<p>Every AI connects the same way: add the URL above as a custom
+MCP connector, sign in with your AILinux account on the consent
+page, then choose your own projects and approve. No client ID and
+no password for the AI. Grants belong to your AILinux account, one
+revocable identity per AI, and you can revoke every grant below at
+any time.</p>
+<ul>
+<li><strong>ChatGPT</strong> (consent proven, full connect pending):
+Settings, Connectors, add a custom connector with the URL above.</li>
+<li><strong>Grok</strong> (untested): grok.com, Connectors, New
+Connector, Custom, paste the URL above. The path
+<code>/v1/mcp</code> must be part of the URL.</li>
+<li><strong>Muse</strong> (untested): Customize, Connectors, Add
+custom connector, paste the URL above, leave OAuth client fields
+empty (automatic registration).</li>
+<li><strong>Mistral Le Chat / Vibe</strong> (untested): Connectors,
+Add Connector, Custom MCP Connector, name without spaces, paste
+the URL above, authentication OAuth 2.1 (auto-detect).</li>
+<li><strong>Other MCP clients</strong> (untested): remote/streamable
+HTTP server with the URL above; OAuth discovery, dynamic client
+registration and PKCE are supported.</li>
+</ul>"""
+
 def web_ui(board, user=None, csrf="", message="", wp_id=None):
     # Slice 13: anonymous sees no projects at all; a logged-in
     # AILinux user sees and edits/deletes only their own projects.
@@ -2887,6 +3057,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
         out.append('<p>Please <a href="/login">sign in with your AILinux account</a> '
                    "to see, edit and delete your projects. "
                    "No projects are shown before you sign in.</p>")
+    out.append(connect_ai_ui())
     def hidden(**kw):
         return "".join(
             f'<input type="hidden" name="{k}" value="{html.escape(str(v), quote=True)}">'
@@ -3044,7 +3215,9 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
             st=board.budget_status(ag,pid)
             parts=", ".join(f"{cls} {v['used_today']}/{v['daily_limit']}"
                             for cls,v in st["classes"].items())
-            out.append(f"<li>{html.escape(ag)} [{html.escape(g['role'])}]"
+            client_name = board.agent_client_name(ag)
+            via = f" via {html.escape(client_name)}" if client_name else ""
+            out.append(f"<li>{html.escape(ag)}{via} [{html.escape(g['role'])}]"
                        f"{' (owner, exempt)' if st['owner_exempt'] else ''}: "
                        f"{html.escape(parts)}")
             if g["role"]!="owner":
@@ -3068,6 +3241,42 @@ def _append_query(url, params):
     return url+sep+urlencode(params)
 
 class H(BaseHTTPRequestHandler):
+    def _cors_origin(self):
+        origin = self.headers.get("Origin", "")
+        return origin if origin in CORS_ALLOWED_ORIGINS else ""
+    def _send_cors(self):
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Expose-Headers",
+                             "WWW-Authenticate, Mcp-Session-Id")
+            self.send_header("Vary", "Origin")
+    def do_OPTIONS(self):
+        path = urlparse(self.path).path
+        api = path == "/v1/mcp" or path.startswith(
+            ("/oauth/register", "/oauth/token", "/oauth/revoke",
+             "/.well-known/oauth", "/.well-known/openid"))
+        if not api:
+            return self._j(404, {"error": "not found"})
+        if not self._cors_origin():
+            # Foreign browser origin: no CORS grant, honest 403.
+            return self._j(403, {"error": "origin not allowed"})
+        self.send_response(204)
+        self._send_cors()
+        self.send_header("Access-Control-Allow-Methods",
+                         "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Authorization, Content-Type, "
+                         "MCP-Protocol-Version, Mcp-Session-Id, "
+                         "Last-Event-ID")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
+    def do_DELETE(self):
+        if urlparse(self.path).path == "/v1/mcp":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self._send_cors(); self.end_headers(); return
+        return self._j(404, {"error": "not found"})
     def _session_token(self):
         for part in self.headers.get("Cookie","").split(";"):
             name,sep,value=part.strip().partition("=")
@@ -3138,7 +3347,9 @@ class H(BaseHTTPRequestHandler):
             self._j(200,protected_resource_metadata())
         elif path in ("/.well-known/oauth-authorization-server",
                       "/.well-known/oauth-authorization-server/oauth",
-                      "/oauth/.well-known/oauth-authorization-server"):
+                      "/oauth/.well-known/oauth-authorization-server",
+                      "/.well-known/openid-configuration",
+                      "/oauth/.well-known/openid-configuration"):
             self._j(200,authorization_server_metadata())
         elif path=="/oauth/consent":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
@@ -3182,7 +3393,7 @@ class H(BaseHTTPRequestHandler):
                 if BOARD.oauth_client_redirect_valid(
                         q.get("client_id",""),q.get("redirect_uri","")):
                     params={"error":"invalid_request",
-                            "error_description":str(e)}
+                            "error_description":str(e),"iss":ISSUER_URL}
                     if q.get("state"): params["state"]=q["state"]
                     self._redirect(_append_query(q["redirect_uri"],params))
                 else:
@@ -3190,9 +3401,24 @@ class H(BaseHTTPRequestHandler):
                     self._j(code,{"error":"invalid_request",
                                   "error_description":str(e)})
         elif path=="/v1/mcp":
-            # Streamable HTTP without server-initiated SSE: GET/DELETE 405.
+            # Streamable HTTP without server-initiated SSE: GET is 405,
+            # but unauthenticated clients that probe with GET first
+            # still need the OAuth challenge to start discovery.
+            auth=self.headers.get("Authorization","")
+            token=auth[7:] if auth.startswith("Bearer ") else ""
+            if not BOARD.agent_for(token):
+                data=json.dumps({"error":"unauthorized"}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type","application/json")
+                self.send_header("WWW-Authenticate",
+                    f'Bearer resource_metadata="{BASE_URL}'
+                    f'/.well-known/oauth-protected-resource/v1/mcp", '
+                    f'scope="{OAUTH_SCOPE}"')
+                self._send_cors(); self.end_headers()
+                self.wfile.write(data); return
             self.send_response(405)
-            self.send_header("Allow","POST"); self.end_headers()
+            self.send_header("Allow","POST")
+            self._send_cors(); self.end_headers()
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         length=int(self.headers.get("Content-Length",0) or 0)
@@ -3210,11 +3436,17 @@ class H(BaseHTTPRequestHandler):
                 body["project_ids"]=body["projectsheets_projects"]
         try:
             if path=="/oauth/register":
-                return self._j(201,BOARD.oauth_register_client(
-                    body.get("client_name",""),body.get("redirect_uris",[]),
-                    body.get("grant_types"),body.get("response_types"),
-                    body.get("token_endpoint_auth_method"),
-                    body.get("scope")))
+                try:
+                    return self._j(201,BOARD.oauth_register_client(
+                        body.get("client_name",""),
+                        body.get("redirect_uris",[]),
+                        body.get("grant_types"),body.get("response_types"),
+                        body.get("token_endpoint_auth_method"),
+                        body.get("scope")))
+                except ValueError as e:
+                    return self._j(400,{
+                        "error":"invalid_client_metadata",
+                        "error_description":str(e)})
             if path=="/oauth/consent/login-start":
                 sel=body.get("project_ids")
                 if isinstance(sel,str):
@@ -3253,9 +3485,10 @@ class H(BaseHTTPRequestHandler):
                 # Browser flow: 302 back to the client callback. The code
                 # travels only in the redirect, never in a response body.
                 if result["status"]=="approved":
-                    params={"code":result["code"]}
+                    params={"code":result["code"],"iss":ISSUER_URL}
                 else:
-                    params={"error":result.get("error","access_denied")}
+                    params={"error":result.get("error","access_denied"),
+                            "iss":ISSUER_URL}
                 if result.get("state"): params["state"]=result["state"]
                 return self._redirect(_append_query(result["redirect_uri"],params))
             if path=="/oauth/consent/login-callback":
@@ -3294,9 +3527,10 @@ class H(BaseHTTPRequestHandler):
                     new_project_name=body.get("projectsheets_new_project") or None,
                     repeat_proof=body.get("consent_proof") or None)
                 if result["status"]=="approved":
-                    params={"code":result["code"]}
+                    params={"code":result["code"],"iss":ISSUER_URL}
                 else:
-                    params={"error":result.get("error","access_denied")}
+                    params={"error":result.get("error","access_denied"),
+                            "iss":ISSUER_URL}
                 if result.get("state"): params["state"]=result["state"]
                 self.send_response(302)
                 self.send_header("Location",
@@ -3305,18 +3539,56 @@ class H(BaseHTTPRequestHandler):
                                  "ps_consent=; Path=/oauth; HttpOnly; "
                                  "SameSite=Lax; Max-Age=0")
                 self._oauth_headers(); self.end_headers(); return
-            if path=="/oauth/token":
-                if body.get("grant_type")=="refresh_token":
-                    return self._j(200,BOARD.oauth_refresh_token(
-                        body.get("refresh_token",""),body.get("client_id",""),
-                        body.get("resource") or None))
-                if body.get("grant_type")!="authorization_code":
-                    return self._j(400,{"error":"unsupported_grant_type"})
-                return self._j(200,BOARD.oauth_exchange_code(
-                    body.get("code",""),body.get("client_id",""),body.get("redirect_uri",""),
-                    body.get("code_verifier",""),body.get("resource","")))
-            if path=="/oauth/revoke":
-                return self._j(200,BOARD.oauth_revoke_token(body.get("token","")))
+            if path in ("/oauth/token","/oauth/revoke"):
+                # Client authentication: body client_secret
+                # (client_secret_post) or HTTP Basic
+                # (client_secret_basic, Mistral/Grok style). Public
+                # clients send neither and rely on PKCE.
+                client_id=body.get("client_id","")
+                client_secret=body.get("client_secret") or None
+                auth=self.headers.get("Authorization","")
+                if auth.startswith("Basic "):
+                    try:
+                        decoded=base64.b64decode(
+                            auth[6:]).decode("utf-8","replace")
+                        basic_id,_,basic_secret=decoded.partition(":")
+                        client_id=client_id or basic_id
+                        client_secret=client_secret or basic_secret
+                    except Exception:
+                        return self._j(401,{"error":"invalid_client",
+                            "error_description":"bad Basic credentials"})
+                try:
+                    if path=="/oauth/revoke":
+                        return self._j(200,BOARD.oauth_revoke_token(
+                            body.get("token",""),client_id or None,
+                            client_secret))
+                    if body.get("grant_type")=="refresh_token":
+                        return self._j(200,BOARD.oauth_refresh_token(
+                            body.get("refresh_token",""),client_id,
+                            body.get("resource") or None,
+                            client_secret=client_secret))
+                    if body.get("grant_type")!="authorization_code":
+                        return self._j(400,
+                                       {"error":"unsupported_grant_type"})
+                    return self._j(200,BOARD.oauth_exchange_code(
+                        body.get("code",""),client_id,
+                        body.get("redirect_uri",""),
+                        body.get("code_verifier",""),
+                        body.get("resource",""),
+                        client_secret=client_secret))
+                except PermissionError as e:
+                    if str(e).startswith("invalid_client"):
+                        data=json.dumps({"error":"invalid_client",
+                            "error_description":str(e)}).encode()
+                        self.send_response(401)
+                        self.send_header("Content-Type",
+                                         "application/json")
+                        self.send_header("WWW-Authenticate",
+                                         'Basic realm="projectsheets"')
+                        self._send_cors(); self.end_headers()
+                        self.wfile.write(data); return
+                    return self._j(400,{"error":"invalid_grant",
+                                        "error_description":str(e)})
             if path=="/login/callback":
                 proof=body.get("proof") if isinstance(body.get("proof"),dict) else {
                     k:body.get(k) for k in ("wordpress_user","mock","assertion")
@@ -3463,6 +3735,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Type","application/json")
             self.send_header("WWW-Authenticate",
                 f'Bearer resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource/v1/mcp", scope="{OAUTH_SCOPE}"')
+            self._send_cors()
             self.end_headers(); self.wfile.write(data); return
         if isinstance(body,dict) and body.get("jsonrpc")=="2.0" or isinstance(body,list):
             status,resp=mcp_handle(BOARD,agent,body)
@@ -3549,6 +3822,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type","application/json")
         if urlparse(self.path).path.startswith(("/oauth/","/.well-known/oauth")):
             self._oauth_headers()
+        self._send_cors()
         self.end_headers(); self.wfile.write(data)
     def log_message(self,*a): pass
 

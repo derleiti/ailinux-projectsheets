@@ -88,10 +88,12 @@ class Slice9UnknownClient(unittest.TestCase):
         self.assertEqual("pending_human_consent", req["status"])
 
     def test_dcr_rejects_unsupported_metadata(self):
+        # Slice 18: client_secret_basic and unknown scopes are now
+        # accepted (secret issued / scope normalized); grant and
+        # response types we never issue stay rejected.
         for kw in (dict(grant_types=["client_credentials"]),
                    dict(response_types=["token"]),
-                   dict(token_endpoint_auth_method="client_secret_basic"),
-                   dict(scope="admin")):
+                   dict(token_endpoint_auth_method="private_key_jwt")):
             with self.assertRaises(ValueError, msg=str(kw)):
                 self.b.oauth_register_client(
                     "X", ["https://x.example/cb"], **kw)

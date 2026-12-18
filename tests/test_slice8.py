@@ -55,10 +55,14 @@ class Slice8Board(unittest.TestCase):
         req = self.authorize(scope="mcp")
         self.assertEqual(OAUTH_SCOPE,
                          self.b.oauth_consent_details(req["request_id"])["scope"])
-        with self.assertRaises(ValueError):
-            self.authorize(scope="admin")
-        with self.assertRaises(ValueError):
-            self.authorize(scope="")
+        # Slice 18: unknown/missing scope normalizes to the only
+        # issued scope instead of breaking hosted-client onboarding;
+        # the consent page and token response state that scope.
+        for scope in ("admin", ""):
+            req = self.authorize(scope=scope)
+            self.assertEqual(
+                OAUTH_SCOPE,
+                self.b.oauth_consent_details(req["request_id"])["scope"])
 
     def test_no_selection_no_approval_request_stays_pending(self):
         req = self.authorize()
@@ -244,10 +248,12 @@ class Slice8Http(unittest.TestCase):
                       "client_id": client_id,
                       "redirect_uri": "https://c.example/cb",
                       "code_verifier": "wrong", "resource": RESOURCE_URL}
-        status, _, _ = self.req(
+        status, _, data = self.req(
             "POST", "/oauth/token", urlencode(token_form),
             {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(403, status)
+        # Slice 18: OAuth-shaped error, 400 invalid_grant.
+        self.assertEqual(400, status)
+        self.assertIn(b"invalid_grant", data)
         token_form["code_verifier"] = self.verifier
         status, _, data = self.req(
             "POST", "/oauth/token", urlencode(token_form),

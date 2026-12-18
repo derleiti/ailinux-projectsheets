@@ -98,7 +98,7 @@ class Slice20Mirror(unittest.TestCase):
                                 {"project_id": self.pid})
         self.assertTrue(via["synced"])
         tools = {t["name"]: t for t in app.mcp_tools_list()}
-        self.assertEqual(40, len(tools))
+        self.assertEqual(44, len(tools))
         for name in ("source_status", "source_tree", "source_file"):
             self.assertTrue(
                 tools[name]["annotations"]["readOnlyHint"], name)

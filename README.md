@@ -121,6 +121,23 @@ of an assigned entry returns it to `in_queue`, and the scheduler
 returns entries queued longer than 24h (`QUEUE_TTL`) to `offen`.
 Draft follow-ups do not queue anything; only approved ones do.
 
+Approvals: an agent requests a binding, expiring (default 48h, max
+7 days) owner decision on one exact action (`merge`, `deploy`,
+`release`, `delete`, `cost`, `external_message`, `shell`, `other`)
+via `board_request_approval` with summary, why, consequence of "no",
+exact scope (head SHA required for merge/deploy/release) and
+evidence links. The Approvals tab (counter badge) and the Overview
+"Needs your decision" section list pending approvals first; only the
+human owner decides there (Approve / Reject / Request changes,
+optional comment, CSRF-protected). There is deliberately no MCP
+decide tool and the requesting agent can never decide its own
+request. Approved is not done: the requesting agent reports
+`completed`/`failed` with evidence via
+`board_report_approval_result`; a head-SHA mismatch is rejected and
+flagged, never silently completed. Expired approvals can neither be
+decided nor reported completed. Request, decision and result are
+audit-logged; no automatic execution. Gates stay as they are.
+
 Slice 8 makes it connectable by a standard MCP client: streamable-HTTP
 MCP on `POST /v1/mcp` (JSON-RPC 2.0 `initialize` with protocolVersion
 negotiation, `notifications/initialized` -> 202, `ping`, `tools/list`
@@ -290,7 +307,7 @@ code" opens a read-only tree/file browser (line numbers, binary and
 oversized files reported honestly, symlinks shown, never followed).
 Agents with a project grant get the same read surface as MCP tools
 `source_status`, `source_tree`, `source_file` (all
-`readOnlyHint: true`, 40 tools total). Paths are validated and only
+`readOnlyHint: true`, 44 tools total). Paths are validated and only
 ever handed to `git ls-tree`/`cat-file` at the synced commit inside
 the mirror. Editing arrives in a later slice as branch/PR with
 tests and owner gates; nothing here writes to GitHub or production.

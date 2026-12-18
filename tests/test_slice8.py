@@ -129,7 +129,7 @@ class Slice8Board(unittest.TestCase):
         status, resp = mcp_handle(self.b, "agent-x", {
             "jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = resp["result"]["tools"]
-        self.assertEqual(40, len(tools))
+        self.assertEqual(44, len(tools))
         self.assertEqual(set(TOOLS), {t["name"] for t in tools})
         for t in tools:
             schema = t["inputSchema"]
@@ -154,8 +154,8 @@ class Slice8Board(unittest.TestCase):
         self.assertEqual(-32601, resp["error"]["code"])
         status, resp = mcp_handle(self.b, "agent-x", {"bad": True})
         self.assertEqual(-32600, resp["error"]["code"])
-        self.assertEqual(40, len(TOOL_SPECS))
-        self.assertEqual(40, len(mcp_tools_list()))
+        self.assertEqual(44, len(TOOL_SPECS))
+        self.assertEqual(44, len(mcp_tools_list()))
 
 class Slice8Http(unittest.TestCase):
     def setUp(self):
@@ -275,7 +275,7 @@ class Slice8Http(unittest.TestCase):
                   "params": {"protocolVersion": "2025-06-18"}},
                  lambda r: r["result"]["serverInfo"]["name"]),
                 ({"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                 lambda r: len(r["result"]["tools"]) == 40),
+                 lambda r: len(r["result"]["tools"]) == 44),
                 ({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                   "params": {"name": "board_whoami", "arguments": {}}},
                  lambda r: r["result"]["structuredContent"]["projects"])):

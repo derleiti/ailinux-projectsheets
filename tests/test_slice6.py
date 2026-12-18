@@ -172,7 +172,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
         self.assertEqual(2, status["ticks"])
         self.assertIsNotNone(status["last_tick_at"])
         self.assertIn("board_scheduler_status", TOOLS)
-        self.assertEqual(40, len(TOOLS))
+        self.assertEqual(44, len(TOOLS))
 
     def test_scheduler_delivers_after_budget_window_and_kill_switch(self):
         self.b.budget_set("markus", self.pid, "grok", "auto_reprompt", 30,

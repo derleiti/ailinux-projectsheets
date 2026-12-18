@@ -161,7 +161,7 @@ Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason; agents have no
 delete tool, the human owner edits/deletes everything in the web UI
 (own projects only, audit-logged).
-Tests: `cd tests && python3 -m unittest discover -v` (110 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (114 tests).
 
 Slice 15 (consent resubmit cookieless): the decide-session success
 response clears the consent cookie, so a resubmit arriving after it
@@ -184,6 +184,20 @@ must not intersect it with the global snippet CSP on /oauth/consent
 (separate TriForce PR). All user-visible login/consent/web-UI and
 browser error texts are English (Approve/Deny); sheet/priority/
 status values stay unchanged, only their display labels are English.
+
+Slice 17 (GitHub import, stacked on Slice 16): the owner web UI has
+"Import from GitHub" (username field, default derleiti, owner session
++ CSRF + audit). Public repos are fetched token-free from
+api.github.com with pagination (fixed host, validated username,
+same-host redirects only, 10s timeout, honest rate-limit errors,
+nothing written on fetch failure). One project per repo (name =
+repo name, goal = description + URL) with a recognizable GitHub
+status entry (URL, description, language, default branch,
+visibility, open issues incl. PRs, stars/forks, last push,
+archived/fork, import time). Re-import matches by stored GitHub
+repo id/URL and updates the entry instead of duplicating; manually
+created projects are adopted without overwriting name/goal. The
+import creates no AI grants.
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

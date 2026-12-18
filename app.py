@@ -155,6 +155,16 @@ AUTO_REPROMPT_MAX_COOLDOWN = 86400
 AUTO_REPROMPT_DEFAULT_LIMIT = 10
 AUTO_REPROMPT_MAX_LIMIT = 50
 ACCESS_TOKEN_TTL = 3600
+# OAuth token introspection (RFC 7662), P1: dark by default. Enabling
+# needs PROJECTSHEETS_INTROSPECTION_ENABLED=1 plus an explicit caller
+# allowlist; caller secrets stay in oauth_clients as SHA-256 hashes
+# (existing confidential-client pattern), never in env/config plaintext.
+INTROSPECTION_MAX_BODY = 8192
+INTROSPECTION_DEFAULT_RATE_PER_MINUTE = 600
+def _env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+def _env_csv(name):
+    return [x.strip() for x in os.environ.get(name, "").split(",") if x.strip()]
 REFRESH_TOKEN_TTL = 30*24*3600
 SCHEDULER_DEFAULT_INTERVAL = 60
 WP_SITE_URL = os.environ.get("PROJECTSHEETS_WP_SITE_URL", "https://ailinux.me").rstrip("/")
@@ -202,6 +212,13 @@ def mock_wordpress_admin_proof_verifier(expected_user="markus"):
                     "source":"mock"}
         return None
     return verify
+
+class IntrospectionError(PermissionError):
+    """Caller/request error at /oauth/introspect (never token state)."""
+    def __init__(self, status, error, retry_after=None):
+        super().__init__(error)
+        self.status = status; self.error = error
+        self.retry_after = retry_after
 
 class UnauthorizedError(PermissionError):
     """No web session: HTTP layer maps this to 401 (not 403)."""
@@ -281,7 +298,9 @@ def validate_source_path(path):
 class Board:
     def __init__(self, db_path=":memory:", wordpress_proof_verifier=None,
                  mirror_dir=None,
-                 wordpress_proof_secret=None, wordpress_site_url=None, login_portal_url=None):
+                 wordpress_proof_secret=None, wordpress_site_url=None, login_portal_url=None, introspection_enabled=None,
+                 introspection_clients=None, introspection_resources=None,
+                 introspection_rate_per_minute=None):
         # Live gate: signed WordPress assertion (secret configured) or an
         # injected verifier callable for tests. Default neither = denied.
         self.wordpress_proof_verifier=wordpress_proof_verifier
@@ -292,6 +311,27 @@ class Board:
         if _portal.scheme!="https" and _portal.hostname not in ("localhost","127.0.0.1","::1"):
             raise ValueError("login portal URL must be https")
         self.github_fetcher=None  # injectable for tests; None = live API
+        self.introspection_enabled = (
+            _env_flag("PROJECTSHEETS_INTROSPECTION_ENABLED")
+            if introspection_enabled is None else bool(introspection_enabled))
+        self.introspection_clients = set(
+            _env_csv("PROJECTSHEETS_INTROSPECTION_CLIENTS")
+            if introspection_clients is None else introspection_clients)
+        self.introspection_resources = set(
+            _env_csv("PROJECTSHEETS_INTROSPECTION_RESOURCES")
+            if introspection_resources is None
+            else introspection_resources) or {RESOURCE_URL}
+        if introspection_rate_per_minute is None:
+            try:
+                introspection_rate_per_minute = int(os.environ.get(
+                    "PROJECTSHEETS_INTROSPECTION_RATE_PER_MINUTE",
+                    INTROSPECTION_DEFAULT_RATE_PER_MINUTE))
+            except ValueError:
+                introspection_rate_per_minute = \
+                    INTROSPECTION_DEFAULT_RATE_PER_MINUTE
+        self.introspection_rate_per_minute = max(
+            0, int(introspection_rate_per_minute))
+        self._introspection_calls = {}
         # Slice 20: bare source mirrors under the data directory
         # (next to the DB), overridable for tests/deployments.
         self.mirror_dir = mirror_dir or os.environ.get(
@@ -2664,6 +2704,88 @@ class Board:
                 self._audit(row["agent"],"oauth_token_family_revoked")
                 self.db.commit(); return {"revoked":True,"kind":"refresh_token_family"}
             self.db.commit(); return {"revoked":False}
+    def oauth_introspect(self, token, caller_id, caller_secret, now=None):
+        """RFC 7662 introspection for allowlisted resource servers.
+
+        Caller must be a confidential client (stored secret hash) on the
+        explicit allowlist. Every inactive case (unknown, expired,
+        revoked, refresh token, foreign resource) returns exactly
+        {"active": False}; caller problems raise IntrospectionError.
+        The token and caller secret are never logged or audited.
+        """
+        now = time.time() if now is None else now
+        with self.lock:
+            row = self.db.execute(
+                "SELECT client_secret_hash FROM oauth_clients "
+                "WHERE client_id=?", (caller_id or "",)).fetchone()
+            stored = (row[0] or "") if row else ""
+            given = hashlib.sha256(
+                (caller_secret or "").encode()).hexdigest()
+            if not stored or not secrets.compare_digest(given, stored):
+                self._audit(caller_id or "unknown", "oauth_introspect",
+                            detail="result=error error=invalid_client")
+                self.db.commit()
+                raise IntrospectionError(401, "invalid_client")
+            if caller_id not in self.introspection_clients:
+                self._audit(caller_id, "oauth_introspect",
+                            detail="result=error error=unauthorized_client")
+                self.db.commit()
+                raise IntrospectionError(403, "unauthorized_client")
+            calls = [t for t in self._introspection_calls.get(caller_id, [])
+                     if t > now - 60]
+            if len(calls) >= self.introspection_rate_per_minute:
+                self._introspection_calls[caller_id] = calls
+                self._audit(caller_id, "oauth_introspect",
+                            detail="result=error error=rate_limited")
+                self.db.commit()
+                retry = max(1, int(calls[0] + 60 - now)) if calls else 60
+                raise IntrospectionError(
+                    429, "temporarily_unavailable", retry_after=retry)
+            calls.append(now)
+            self._introspection_calls[caller_id] = calls
+            digest = hashlib.sha256((token or "").encode()).hexdigest()
+            tok = self.db.execute(
+                "SELECT * FROM oauth_tokens WHERE token_hash=?",
+                (digest,)).fetchone()
+            active = bool(tok) and not tok["revoked"] and \
+                tok["resource"] in self.introspection_resources and \
+                (tok["expires_at"] is None or tok["expires_at"] > now)
+            if not active:
+                # Comparable work to the active path (grant lookup),
+                # so inactive reasons stay indistinguishable.
+                self.db.execute(
+                    "SELECT project_id FROM grants WHERE agent=?",
+                    (tok["agent"] if tok else "",)).fetchall()
+                self._audit(caller_id, "oauth_introspect",
+                            detail="result=inactive")
+                self.db.commit()
+                return {"active": False}
+            granted = {r[0] for r in self.db.execute(
+                "SELECT project_id FROM grants WHERE agent=?",
+                (tok["agent"],))}
+            family = self.db.execute(
+                "SELECT project_ids FROM oauth_refresh_tokens "
+                "WHERE family_id=? ORDER BY created_at DESC LIMIT 1",
+                (tok["family_id"] or "",)).fetchone() \
+                if tok["family_id"] else None
+            if family:
+                try:
+                    consented = {int(x) for x in json.loads(family[0])}
+                except (TypeError, ValueError):
+                    consented = set()
+                granted &= consented
+            self._audit(caller_id, "oauth_introspect",
+                        detail=f"result=active sub={tok['agent']}")
+            self.db.commit()
+            return {"active": True, "iss": ISSUER_URL,
+                    "sub": tok["agent"], "client_id": tok["client_id"],
+                    "aud": [tok["resource"]], "scope": tok["scope"],
+                    "exp": int(tok["expires_at"]) if tok["expires_at"]
+                           else int(tok["created_at"]) + ACCESS_TOKEN_TTL,
+                    "iat": int(tok["created_at"]),
+                    "nbf": int(tok["created_at"]),
+                    "token_type": "Bearer",
+                    "granted_projects": sorted(granted)}
     # Web UI login + owner writes (Slice 11). Login reuses the signed
     # WordPress-admin proof with its own purpose, bound to a one-time
     # challenge; consent assertions can never log in and vice versa.
@@ -3837,8 +3959,11 @@ def protected_resource_metadata():
             "resource_name":"AILinux ProjectSheets",
             "resource_documentation":BASE_URL}
 
-def authorization_server_metadata():
-    return {"issuer":ISSUER_URL,
+def authorization_server_metadata(introspection_enabled=None):
+    if introspection_enabled is None:
+        introspection_enabled = _env_flag(
+            "PROJECTSHEETS_INTROSPECTION_ENABLED")
+    meta = {"issuer":ISSUER_URL,
             "authorization_endpoint":ISSUER_URL+"/authorize",
             "token_endpoint":ISSUER_URL+"/token",
             "registration_endpoint":ISSUER_URL+"/register",
@@ -3856,6 +3981,11 @@ def authorization_server_metadata():
             "ui_locales_supported":["en"],
             "service_documentation":BASE_URL,
             "scopes_supported":OAUTH_SCOPES_SUPPORTED}
+    if introspection_enabled:
+        meta["introspection_endpoint"] = ISSUER_URL + "/introspect"
+        meta["introspection_endpoint_auth_methods_supported"] = [
+            "client_secret_basic"]
+    return meta
 
 def login_portal_url(board, proof_params, tab=None):
     """login.ailinux.me URL that returns to the WP proof page.
@@ -5639,7 +5769,14 @@ class H(BaseHTTPRequestHandler):
                       "/oauth/.well-known/oauth-authorization-server",
                       "/.well-known/openid-configuration",
                       "/oauth/.well-known/openid-configuration"):
-            self._j(200,authorization_server_metadata())
+            self._j(200,authorization_server_metadata(BOARD.introspection_enabled))
+        elif path=="/oauth/introspect" and BOARD.introspection_enabled:
+            data=json.dumps({"error":"invalid_request"}).encode()
+            self.send_response(405)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Allow","POST")
+            self._oauth_headers(); self.end_headers()
+            self.wfile.write(data)
         elif path=="/oauth/consent":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
             ctoken=self._cookie_value("ps_consent")
@@ -5735,6 +5872,8 @@ class H(BaseHTTPRequestHandler):
                         theme=self._theme()))
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
+        if urlparse(self.path).path=="/oauth/introspect":
+            return self._oauth_introspect()
         length=int(self.headers.get("Content-Length",0) or 0)
         if length>262144:
             return self._j(413,{"error":"request body too large"})
@@ -6159,11 +6298,66 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Cache-Control","no-store")
-    def _j(self,code,obj):
+    def _oauth_introspect(self):
+        if not BOARD.introspection_enabled:
+            return self._j(404,{"error":"not found"})
+        parsed=urlparse(self.path)
+        def err(code,error,extra=None):
+            return self._j(code,{"error":error},extra_headers=extra)
+        if "token" in parse_qs(parsed.query):
+            return err(400,"invalid_request")
+        ctype=(self.headers.get("Content-Type","").split(";")[0]
+               .strip().lower())
+        if ctype!="application/x-www-form-urlencoded":
+            return err(400,"invalid_request")
+        try:
+            length=int(self.headers.get("Content-Length",0) or 0)
+        except ValueError:
+            return err(400,"invalid_request")
+        if length<0 or length>INTROSPECTION_MAX_BODY:
+            if 0<length<=262144:
+                self.rfile.read(length)
+            return err(400,"invalid_request")
+        raw=self.rfile.read(length) if length else b""
+        try:
+            form=parse_qs(raw.decode("utf-8"),keep_blank_values=True)
+        except (UnicodeDecodeError,ValueError):
+            return err(400,"invalid_request")
+        if len(form.get("token",[]))!=1 or not form["token"][0]:
+            return err(400,"invalid_request")
+        if len(form.get("token_type_hint",[]))>1:
+            return err(400,"invalid_request")
+        auth=self.headers.get("Authorization","")
+        caller_id=caller_secret=""
+        if auth.startswith("Basic "):
+            try:
+                decoded=base64.b64decode(auth[6:],validate=True).decode()
+                caller_id,sep,caller_secret=decoded.partition(":")
+                if not sep:
+                    caller_id=caller_secret=""
+            except Exception:
+                caller_id=caller_secret=""
+        try:
+            result=BOARD.oauth_introspect(
+                form["token"][0],caller_id,caller_secret)
+        except IntrospectionError as e:
+            extra={}
+            if e.status==401:
+                extra["WWW-Authenticate"]=(
+                    'Basic realm="projectsheets-introspection"')
+            if e.retry_after:
+                extra["Retry-After"]=str(e.retry_after)
+            return err(e.status,e.error,extra or None)
+        except Exception:
+            return err(500,"server_error")
+        return self._j(200,result)
+    def _j(self,code,obj,extra_headers=None):
         data=json.dumps(obj).encode(); self.send_response(code)
         self.send_header("Content-Type","application/json")
         if urlparse(self.path).path.startswith(("/oauth/","/.well-known/oauth")):
             self._oauth_headers()
+        for k,v in (extra_headers or {}).items():
+            self.send_header(k,v)
         self._send_cors()
         self.end_headers(); self.wfile.write(data)
     def log_message(self,*a): pass

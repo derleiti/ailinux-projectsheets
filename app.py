@@ -2667,10 +2667,44 @@ TOOL_SPECS = {
  "board_scheduler_status": ("Scheduler status: ticks, last tick, next retry.", {}, []),
 }
 
+# Honest tool annotations: clients such as ChatGPT treat tools without
+# readOnlyHint as write actions and may hide them entirely on read-only
+# connector plans. Read tools must say so; write tools say so too.
+READ_ONLY_TOOLS = frozenset({
+ "board_whoami","board_overview","board_project_brief",
+ "board_list_entries","board_get_entry","board_audit",
+ "board_list_bids","board_negotiation_status",
+ "board_chat_list","board_chat_read","board_chat_search",
+ "board_followup_list","board_followup_get",
+ "board_budget_status","board_auto_reprompt_status",
+ "board_scheduler_status"})
+# Writes that can discard/close/block state get destructiveHint.
+DESTRUCTIVE_TOOLS = frozenset({
+ "board_set_status","board_close_negotiation",
+ "board_followup_discard","board_budget_set",
+ "board_auto_reprompt_set","board_auto_reprompt_pause_agent"})
+# Writes where repeating the same call is safe.
+IDEMPOTENT_TOOLS = frozenset({
+ "board_ack_brief","board_heartbeat","board_release_claim",
+ "board_followup_approve","board_followup_complete",
+ "board_budget_set","board_auto_reprompt_set",
+ "board_auto_reprompt_pause_agent"})
+
+def tool_annotations(name):
+    read_only = name in READ_ONLY_TOOLS
+    return {"title": name.replace("_"," ").title(),
+            "readOnlyHint": read_only,
+            "destructiveHint": (not read_only
+                                and name in DESTRUCTIVE_TOOLS),
+            "idempotentHint": read_only or name in IDEMPOTENT_TOOLS,
+            "openWorldHint": False}
+
 def mcp_tools_list():
-    return [{"name":name,"description":desc,
+    return [{"name":name,"title":name.replace("_"," ").title(),
+             "description":desc,
              "inputSchema":{"type":"object","properties":props,
-                            "required":req,"additionalProperties":False}}
+                            "required":req,"additionalProperties":False},
+             "annotations":tool_annotations(name)}
             for name,(desc,props,req) in TOOL_SPECS.items()]
 
 def _rpc_result(rid, result):

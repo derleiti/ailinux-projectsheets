@@ -96,7 +96,7 @@ class QueueStatus(unittest.TestCase):
 
     def test_tool_and_badge(self):
         self.assertIn("board_assign_entry", TOOL_SPECS)
-        self.assertEqual(44, len(TOOL_SPECS))
+        self.assertEqual(45, len(TOOL_SPECS))
         self.b.assign_entry("markus", self.eid, "nova")
         row = self.b.list_entries("grok", self.pid, "todo")[0]
         self.assertIn("In queue", _entry_badges(row))

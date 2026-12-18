@@ -186,7 +186,7 @@ class Approvals(unittest.TestCase):
         for expected in ("approval_request", "approval_decision",
                          "approval_result"):
             self.assertIn(expected, actions)
-        self.assertEqual(44, len(TOOL_SPECS))
+        self.assertEqual(45, len(TOOL_SPECS))
         by = {t["name"]: t["annotations"] for t in mcp_tools_list()}
         self.assertTrue(by["board_list_approvals"]["readOnlyHint"])
         self.assertTrue(by["board_get_approval"]["readOnlyHint"])

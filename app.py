@@ -582,10 +582,10 @@ class Board:
         return row
     def list_entries(self, agent, pid, sheet=None, status=None, limit=100):
         self._require(agent,pid)
-        q="SELECT * FROM entries WHERE project_id=?"; args=[pid]
-        if sheet: q+=" AND sheet=?"; args.append(sheet)
-        if status: q+=" AND status=?"; args.append(status)
-        q+=" ORDER BY id LIMIT ?"; args.append(limit)
+        q=("SELECT entries.*, claims.id AS claim_id, claims.agent AS claim_agent, claims.heartbeat_at AS claim_heartbeat_at, claims.expires_at AS claim_expires_at FROM entries LEFT JOIN claims ON claims.entry_id=entries.id AND claims.active=1 WHERE entries.project_id=?"); args=[pid]
+        if sheet: q+=" AND entries.sheet=?"; args.append(sheet)
+        if status: q+=" AND entries.status=?"; args.append(status)
+        q+=" ORDER BY entries.id LIMIT ?"; args.append(limit)
         return [dict(r) for r in self.db.execute(q,args)]
     def get_entry(self, agent, eid):
         e=self._entry(eid); self._require(agent,e["project_id"])
@@ -668,7 +668,7 @@ class Board:
             except sqlite3.IntegrityError:
                 holder=self.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(eid,)).fetchone()
                 raise PermissionError(f"already claimed by {holder[0] if holder else '?'}")
-            self.db.execute("UPDATE entries SET status='geclaimt',updated_at=? WHERE id=? AND status='offen'",(now,eid))
+            self.db.execute("UPDATE entries SET status='in_arbeit',updated_at=? WHERE id=? AND status IN ('offen','geclaimt')",(now,eid))
             self._budget_record(agent,e["project_id"],"write")
             self._system_message(e["project_id"],"claim",
                 f"Claim: {agent} arbeitet an Eintrag #{eid} '{e['title']}' "
@@ -691,7 +691,7 @@ class Board:
             raise PermissionError("not your claim")
         with self.lock:
             self.db.execute("UPDATE claims SET active=0,note=? WHERE id=?",(reason,claim_id))
-            self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status='geclaimt'",(c["entry_id"],))
+            self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status IN ('geclaimt','in_arbeit')",(c["entry_id"],))
             _e=self._entry(c["entry_id"])
             self._system_message(_e["project_id"],"claim",
                 f"Claim freigegeben: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']}"
@@ -706,7 +706,7 @@ class Board:
             rows=self.db.execute("SELECT * FROM claims WHERE active=1 AND expires_at<?",(now,)).fetchall()
             for c in rows:
                 self.db.execute("UPDATE claims SET active=0,note='heartbeat expired' WHERE id=?",(c["id"],))
-                self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status='geclaimt'",(c["entry_id"],))
+                self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status IN ('geclaimt','in_arbeit')",(c["entry_id"],))
                 _e=self._entry(c["entry_id"])
                 self._system_message(_e["project_id"],"claim",
                     f"Claim abgelaufen: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']} "
@@ -797,7 +797,7 @@ class Board:
             "INSERT INTO claims(entry_id,agent,claimed_at,heartbeat_at,expires_at,note) VALUES(?,?,?,?,?,?)",
             (neg["entry_id"],winner,now,now,now+CLAIM_TTL,f"negotiation {neg['id']}"))
         claim_id=cur.lastrowid
-        self.db.execute("UPDATE entries SET status='geclaimt',updated_at=? WHERE id=?",
+        self.db.execute("UPDATE entries SET status='in_arbeit',updated_at=? WHERE id=?",
                         (now,neg["entry_id"]))
         self.db.execute(
             "UPDATE negotiations SET status='entschieden',winner_agent=?,decided_by=?,decided_at=?,reason=? WHERE id=?",
@@ -1013,9 +1013,9 @@ class Board:
         if status is not None and status not in FOLLOWUP_STATUSES:
             raise ValueError(f"unknown followup status {status}")
         q="SELECT * FROM followups WHERE project_id=?"; args=[pid]
-        if status: q+=" AND status=?"; args.append(status)
+        if status: q+=" AND entries.status=?"; args.append(status)
         if target: q+=" AND target=?"; args.append(target)
-        q+=" ORDER BY id LIMIT ?"; args.append(max(1,min(int(limit),200)))
+        q+=" ORDER BY entries.id LIMIT ?"; args.append(max(1,min(int(limit),200)))
         return [self._followup_dict(r) for r in self.db.execute(q,args)]
     def followup_get(self, agent, fid):
         f=self._followup(fid); self._require(agent,f["project_id"])

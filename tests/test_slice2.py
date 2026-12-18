@@ -44,7 +44,7 @@ class Slice2(unittest.TestCase):
                                           reason="schneller", now=now + 5)
         self.assertEqual("grok", result["winner"])
         entry = self.b.get_entry("nova", self.eid)
-        self.assertEqual("geclaimt", entry["status"])
+        self.assertEqual("in_arbeit", entry["status"])
         self.assertEqual("grok", entry["claim"][0]["agent"])
         self.assertEqual("entschieden", entry["negotiation"]["status"])
         actions = [a["action"] for a in self.b.audit_list("markus", self.pid)]

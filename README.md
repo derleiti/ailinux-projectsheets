@@ -138,6 +138,16 @@ flagged, never silently completed. Expired approvals can neither be
 decided nor reported completed. Request, decision and result are
 audit-logged; no automatic execution. Gates stay as they are.
 
+Linked provenance: MCP instructions require every order/decision/result
+to hang off one todo/status entry anchor. Follow-up prompts and
+approvals carry `entry_ref`, chat/status updates carry `entry_refs`;
+`board_get_entry` returns `linked_approvals`, `linked_followups`,
+`chat_refs`, `audit`, `approval_required` and a `provenance` summary,
+and entry lists/briefs expose the same links, so any agent can trace
+order -> decision -> execution -> evidence and see whether owner
+approval is required before acting. A draft follow-up or chat message
+alone is not an order.
+
 Slice 8 makes it connectable by a standard MCP client: streamable-HTTP
 MCP on `POST /v1/mcp` (JSON-RPC 2.0 `initialize` with protocolVersion
 negotiation, `notifications/initialized` -> 202, `ping`, `tools/list`

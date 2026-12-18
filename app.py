@@ -96,7 +96,23 @@ MCP_INSTRUCTIONS = (
     "binding owner decision via board_request_approval (exact scope "
     "incl. head SHA); no MCP tool can decide an approval, and an "
     "approved action is only done after board_report_approval_result "
-    "with evidence.")
+    "with evidence. Provenance chain (always linked, never orphaned): "
+    "every order, decision and result must be discoverable from its "
+    "entry. Before acting on a todo/status/prompt, call board_get_entry "
+    "and follow linked_approvals, linked_followups, chat_refs and "
+    "audit to see where it came from, who owns it, its queue/claim "
+    "state and whether owner approval is required or already decided. "
+    "Create or reuse one todo/status entry as the anchor; store "
+    "follow-up prompts with entry_ref to that entry, request approvals "
+    "with entry_ref to that entry, and post chat/status updates with "
+    "entry_refs to that entry. A chat message or draft follow-up alone "
+    "is not an order: only an approved follow-up or an entry assigned "
+    "in_queue/claimed in_arbeit is actionable work, and merge/deploy/"
+    "release/delete/cost/external-message/shell actions additionally "
+    "need an approved, unexpired approval linked to the entry. After "
+    "acting, report the approval result with evidence and write the "
+    "outcome back to the same entry/chat refs so the next agent can "
+    "trace order -> decision -> execution -> evidence.")
 
 STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
 STATUSES = {"offen","in_queue","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
@@ -580,10 +596,10 @@ class Board:
         ap_counts = {r[0]:r[1] for r in self.db.execute(
             "SELECT status,COUNT(*) FROM approvals WHERE project_id=? GROUP BY status",(pid,))}
         ap_pending = [dict(r) for r in self.db.execute(
-            "SELECT id,action_type,summary,requesting_agent,expires_at FROM approvals "
+            "SELECT id,entry_ref,action_type,summary,requesting_agent,expires_at FROM approvals "
             "WHERE project_id=? AND status='pending' ORDER BY id",(pid,))]
         fu_mine = [dict(r) for r in self.db.execute(
-            "SELECT id,target,title,chain_depth,author FROM followups WHERE project_id=? "
+            "SELECT id,entry_ref,parent_id,target,title,chain_depth,author FROM followups WHERE project_id=? "
             "AND status='freigegeben' AND target IN (?, 'team') ORDER BY id",(pid,agent))]
         return {"project":p[0],"name":p[1],"goal":p[2],"sheets":sheets,"version":self.version,
                 "entry_counts":counts,"open_gates":gates,
@@ -629,9 +645,17 @@ class Board:
         self._require(agent,pid)
         q=("SELECT entries.*, claims.id AS claim_id, claims.agent AS claim_agent, claims.heartbeat_at AS claim_heartbeat_at, claims.expires_at AS claim_expires_at FROM entries LEFT JOIN claims ON claims.entry_id=entries.id AND claims.active=1 WHERE entries.project_id=?"); args=[pid]
         if sheet: q+=" AND entries.sheet=?"; args.append(sheet)
-        if status: q+=" AND entries.status=?"; args.append(status)
+        if status: q+=" AND status=?"; args.append(status)
         q+=" ORDER BY entries.id LIMIT ?"; args.append(limit)
-        return [dict(r) for r in self.db.execute(q,args)]
+        rows=[dict(r) for r in self.db.execute(q,args)]
+        for d in rows:
+            d["linked_approvals"]=[dict(r) for r in self.db.execute(
+                "SELECT id,action_type,status,summary,requesting_agent,decided_by,expires_at FROM approvals WHERE entry_ref=? ORDER BY id",(d["id"],))]
+            d["linked_followups"]=[dict(r) for r in self.db.execute(
+                "SELECT id,parent_id,author,target,status,title FROM followups WHERE entry_ref=? ORDER BY id",(d["id"],))]
+            d["approval_required"]=bool(d.get("gate")) or any(
+                a["status"] in ("pending","approved") for a in d["linked_approvals"])
+        return rows
     def get_entry(self, agent, eid):
         e=self._entry(eid); self._require(agent,e["project_id"])
         self.expire_negotiations()
@@ -646,6 +670,18 @@ class Board:
             "(SELECT 1 FROM json_each(chat_messages.entry_refs) WHERE value=?) ORDER BY id",
             (e["project_id"],eid))]
         d["audit"]=[dict(r) for r in self.db.execute("SELECT * FROM audit WHERE entry_id=? ORDER BY id",(eid,))]
+        d["linked_approvals"]=[self._approval_dict(r) for r in self.db.execute(
+            "SELECT * FROM approvals WHERE entry_ref=? ORDER BY id",(eid,))]
+        d["linked_followups"]=[self._followup_dict(r) for r in self.db.execute(
+            "SELECT * FROM followups WHERE entry_ref=? ORDER BY id",(eid,))]
+        d["approval_required"]=bool(d.get("gate")) or any(
+            a["status"] in ("pending","approved") for a in d["linked_approvals"])
+        d["provenance"]={"entry_id":eid,"sheet":d["sheet"],"status":d["status"],
+            "author":d["author"],"assigned_agent":d.get("assigned_agent"),
+            "assigned_source":d.get("assigned_source"),
+            "approval_ids":[a["id"] for a in d["linked_approvals"]],
+            "followup_ids":[f["id"] for f in d["linked_followups"]],
+            "chat_ids":[c["id"] for c in d["chat_refs"]]}
         return d
     def update_entry(self, agent, eid, fields, version):
         e=self._entry(eid); self._require_ack(agent,e["project_id"])
@@ -1082,8 +1118,12 @@ class Board:
     # owner/lead) marks done with evidence. NO auto-reprompt: approval
     # delivers nothing by itself, the target picks it up via list/brief.
     # A followup can never approve a gate, merge, release or deploy.
+    def _entry_summary(self,eid):
+        if not eid: return None
+        r=self.db.execute("SELECT id,project_id,sheet,title,status,author,gate,assigned_agent,assigned_source FROM entries WHERE id=?",(eid,)).fetchone()
+        return dict(r) if r else None
     def _followup_dict(self,row):
-        d=dict(row)
+        d=dict(row); d["entry"]=self._entry_summary(d.get("entry_ref"))
         d["expired"]=bool(d["expires_at"] and time.time()>d["expires_at"]
                           and d["status"] in ("entwurf","freigegeben"))
         delivery=self.db.execute(
@@ -1153,9 +1193,9 @@ class Board:
         if status is not None and status not in FOLLOWUP_STATUSES:
             raise ValueError(f"unknown followup status {status}")
         q="SELECT * FROM followups WHERE project_id=?"; args=[pid]
-        if status: q+=" AND entries.status=?"; args.append(status)
+        if status: q+=" AND status=?"; args.append(status)
         if target: q+=" AND target=?"; args.append(target)
-        q+=" ORDER BY entries.id LIMIT ?"; args.append(max(1,min(int(limit),200)))
+        q+=" ORDER BY id LIMIT ?"; args.append(max(1,min(int(limit),200)))
         return [self._followup_dict(r) for r in self.db.execute(q,args)]
     def followup_get(self, agent, fid):
         f=self._followup(fid); self._require(agent,f["project_id"])
@@ -1245,7 +1285,7 @@ class Board:
         if not row: raise KeyError(f"approval {aid} not found")
         return row
     def _approval_dict(self,row):
-        d=dict(row)
+        d=dict(row); d["entry"]=self._entry_summary(d.get("entry_ref"))
         try:
             d["evidence_links"]=json.loads(d.get("evidence_links") or "[]")
         except (TypeError,ValueError):

@@ -1532,32 +1532,81 @@ class Board:
             (hashlib.sha256(str(token).encode()).hexdigest(), request_id,
              time.time())).fetchone()
         return {"user":row[0],"wp_user_id":row[1]} if row else None
-    def consent_session_csrf(self, token):
-        secret=self.wordpress_proof_secret or "projectsheets-local"
-        return hmac.new(secret.encode(),
-                        ("consent-session-csrf:"+str(token)).encode(),
+    def _consent_secret(self):
+        return self.wordpress_proof_secret or "projectsheets-local"
+    def _consent_session_csrf_for_hash(self, session_hash):
+        return hmac.new(self._consent_secret().encode(),
+                        ("consent-session-csrf:"+str(session_hash)).encode(),
                         hashlib.sha256).hexdigest()
+    def consent_session_csrf(self, token):
+        # Derived from the session HASH so the server can verify the
+        # form CSRF from the stored row alone, without the cookie
+        # token (Slice 15 cookieless resubmit).
+        return self._consent_session_csrf_for_hash(
+            hashlib.sha256(str(token).encode()).hexdigest())
+    def _consent_repeat_proof_for_hash(self, request_id, session_hash):
+        return hmac.new(self._consent_secret().encode(),
+                        ("consent-repeat:"+str(request_id)+":"
+                         +str(session_hash)).encode(),
+                        hashlib.sha256).hexdigest()
+    def consent_repeat_proof(self, request_id, token):
+        """Signed, request-bound proof carried by the selection form.
+
+        Live bug 2026-12-18 12:02 CET: the decide-session success
+        response clears the ps_consent cookie, so a resubmit reaching
+        the server afterwards (queued double tap, back-navigation
+        form resubmission, custom-tab restore) arrives cookieless
+        and Slice 14's cookie-only repeat stranded the browser on
+        the error page, code never exchanged. The form therefore
+        carries this HMAC over request_id + session hash (never the
+        raw session token); with the session CSRF it proves the
+        same logged-in consent session inside its window.
+        """
+        return self._consent_repeat_proof_for_hash(
+            request_id,
+            hashlib.sha256(str(token).encode()).hexdigest())
+    def _consent_session_row(self, request_id, token, repeat_proof, used):
+        rows=self.db.execute(
+            "SELECT session_hash,user_login,wp_user_id "
+            "FROM consent_sessions WHERE request_id=? AND used=? "
+            "AND expires_at>?",
+            (request_id, used, time.time())).fetchall()
+        if token:
+            th=hashlib.sha256(str(token).encode()).hexdigest()
+            for row in rows:
+                if secrets.compare_digest(row[0], th):
+                    return row
+        if repeat_proof:
+            for row in rows:
+                if secrets.compare_digest(
+                        self._consent_repeat_proof_for_hash(
+                            request_id, row[0]),
+                        str(repeat_proof)):
+                    return row
+        return None
     def consent_decide_session(self, request_id, token, csrf_token,
                                approved=True, project_ids=None,
-                               new_project_name=None):
-        info=self.consent_session_info(request_id, token)
-        if not info:
+                               new_project_name=None, repeat_proof=None):
+        row=self._consent_session_row(request_id, token, repeat_proof, 0)
+        if not row:
             return self._consent_decide_repeat(
-                request_id, token, csrf_token)
+                request_id, token, csrf_token, repeat_proof)
         if not csrf_token or not secrets.compare_digest(
-                self.consent_session_csrf(token), str(csrf_token)):
+                self._consent_session_csrf_for_hash(row[0]),
+                str(csrf_token)):
             raise PermissionError("consent CSRF token missing or invalid")
         result=self.oauth_approve(
-            request_id, info["user"], approved=approved,
+            request_id, row[1], approved=approved,
             project_ids=project_ids, new_project_name=new_project_name,
-            human_wp_id=info["wp_user_id"])
+            human_wp_id=row[2])
         with self.lock:
             self.db.execute(
                 "UPDATE consent_sessions SET used=1 WHERE session_hash=?",
-                (hashlib.sha256(str(token).encode()).hexdigest(),))
+                (row[0],))
             self.db.commit()
         return result
-    def _consent_decide_repeat(self, request_id, token, csrf_token):
+    def _consent_decide_repeat(self, request_id, token, csrf_token,
+                               repeat_proof=None):
         """Idempotent resubmit of an already-decided consent form.
 
         Live bug 2026-12-18: a double tap sent decide-session twice;
@@ -1570,18 +1619,16 @@ class Board:
         approved request (previous unused codes are invalidated) or
         repeats the denial redirect. Anything else stays 401.
         """
-        if not token:
-            raise UnauthorizedError("consent login required")
-        row=self.db.execute(
-            "SELECT user_login,wp_user_id FROM consent_sessions "
-            "WHERE session_hash=? AND request_id=? AND used=1 "
-            "AND expires_at>?",
-            (hashlib.sha256(str(token).encode()).hexdigest(), request_id,
-             time.time())).fetchone()
+        # Slice 15: the success response clears the cookie, so the
+        # resubmit may arrive cookieless; the form's signed repeat
+        # proof identifies the same used session. CSRF is checked
+        # against the stored session hash either way.
+        row=self._consent_session_row(request_id, token, repeat_proof, 1)
         if not row:
             raise UnauthorizedError("consent login required")
         if not csrf_token or not secrets.compare_digest(
-                self.consent_session_csrf(token), str(csrf_token)):
+                self._consent_session_csrf_for_hash(row[0]),
+                str(csrf_token)):
             raise PermissionError("consent CSRF token missing or invalid")
         req=self.db.execute(
             "SELECT status,redirect_uri,state FROM oauth_requests "
@@ -1616,7 +1663,7 @@ class Board:
                  prev["agent"], prev["project_ids"], prev["role"],
                  prev["scope"], time.time()+300, prev["human_login"],
                  prev["human_wp_id"]))
-            self._audit(row[0], "oauth_consent_reissued",
+            self._audit(row[1], "oauth_consent_reissued",
                         detail=f"agent={prev['agent']} "
                                f"projects={prev['project_ids']}")
             self.db.commit()
@@ -2489,12 +2536,14 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
             f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
             for pr in own) or "<p>Du hast noch keine eigenen Projekte.</p>"
         scsrf=board.consent_session_csrf(consent_token)
+        sproof=board.consent_repeat_proof(request_id, consent_token)
         form=f"""<p>Angemeldet als {html.escape(user)}. Wähle deine eigenen
 Projekte für diese KI (mindestens eins, oder lege ein neues an — ohne
 Auswahl keine Freigabe):</p>
 <form method="post" action="/oauth/consent/decide-session">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="csrf_token" value="{html.escape(scsrf)}">
+<input type="hidden" name="consent_proof" value="{html.escape(sproof)}">
 <fieldset><legend>Deine Projekte</legend>
 {boxes}
 <label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
@@ -3005,7 +3054,8 @@ class H(BaseHTTPRequestHandler):
                     self._cookie_value("ps_consent"),
                     body.get("csrf_token",""),approved=bool(approved),
                     project_ids=sel,
-                    new_project_name=body.get("projectsheets_new_project") or None)
+                    new_project_name=body.get("projectsheets_new_project") or None,
+                    repeat_proof=body.get("consent_proof") or None)
                 if result["status"]=="approved":
                     params={"code":result["code"]}
                 else:
@@ -3241,6 +3291,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Cache-Control","no-store")
     def _j(self,code,obj):
         data=json.dumps(obj).encode(); self.send_response(code)
         self.send_header("Content-Type","application/json")

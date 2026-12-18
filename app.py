@@ -3873,7 +3873,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
     def do_OPTIONS(self):
         path = urlparse(self.path).path
-        api = path == "/v1/mcp" or path.startswith(
+        api = path in ("/v1/mcp", "/") or path.startswith(
             ("/oauth/register", "/oauth/token", "/oauth/revoke",
              "/.well-known/oauth", "/.well-known/openid"))
         if not api:
@@ -3892,7 +3892,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
     def do_DELETE(self):
-        if urlparse(self.path).path == "/v1/mcp":
+        if urlparse(self.path).path in ("/v1/mcp", "/"):
             self.send_response(405)
             self.send_header("Allow", "POST")
             self._send_cors(); self.end_headers(); return
@@ -3945,6 +3945,10 @@ class H(BaseHTTPRequestHandler):
         return self._require_web_session(body)[0]
     def do_GET(self):
         parsed=urlparse(self.path); path=parsed.path
+        if path=="/" and (self.headers.get("Authorization")
+                          or "text/event-stream" in
+                          self.headers.get("Accept","")):
+            path="/v1/mcp"  # root-URL MCP client probe, see do_POST
         if path in ("/","/index.html"):
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
             token=self._session_token()
@@ -4370,6 +4374,10 @@ class H(BaseHTTPRequestHandler):
             return self._browser_error(path, body, 403, str(e))
         except (ValueError,KeyError) as e:
             return self._browser_error(path, body, 400, str(e))
+        if path=="/" and (isinstance(body,list) or
+                          (isinstance(body,dict) and
+                           body.get("jsonrpc")=="2.0")):
+            path="/v1/mcp"  # root-URL MCP alias, same auth/grants
         if path!="/v1/mcp":
             return self._j(404,{"error":"not found"})
         token=self.headers.get("Authorization","").removeprefix("Bearer ")

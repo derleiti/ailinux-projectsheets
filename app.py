@@ -26,8 +26,9 @@ deploy, deletion or cost. OAuth approval is a human action; agents never
 see passwords. Probe tokens are opaque, not production credentials.
 """
 import base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, threading, time
+import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qs, urlencode, quote
 
 BASE_URL = os.environ.get("PROJECTSHEETS_BASE_URL", "https://projectsheets.ailinux.me").rstrip("/")
 RESOURCE_URL = BASE_URL + "/v1/mcp"
@@ -123,6 +124,12 @@ def mock_wordpress_admin_proof_verifier(expected_user="markus"):
 
 class UnauthorizedError(PermissionError):
     """No web session: HTTP layer maps this to 401 (not 403)."""
+class GithubImportError(ValueError):
+    """GitHub import failed honestly (rate limit, HTTP, network).
+
+    Subclasses ValueError so the HTTP layer shows it as a browser
+    error page instead of a raw 500.
+    """
 class BudgetExceeded(PermissionError):
     """Budget or rate limit hit; HTTP layer maps this to 429."""
     def __init__(self, message, retry_after=60):
@@ -141,6 +148,7 @@ class Board:
         _portal=urlparse(self.login_portal_url)
         if _portal.scheme!="https" and _portal.hostname not in ("localhost","127.0.0.1","::1"):
             raise ValueError("login portal URL must be https")
+        self.github_fetcher=None  # injectable for tests; None = live API
         self._scheduler_thread=None; self._scheduler_stop=threading.Event()
         self._scheduler_interval=None; self._scheduler_last_error=""
         self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -240,7 +248,11 @@ class Board:
                               ("grants","owner_wp_id","INT"),
                               ("oauth_codes","human_login","TEXT DEFAULT ''"),
                               ("oauth_codes","human_wp_id","INT"),
-                              ("chat_messages","edited_at","REAL")):
+                              ("chat_messages","edited_at","REAL"),
+                              ("projects","github_repo_id","INT"),
+                              ("projects","github_url","TEXT"),
+                              ("projects","github_entry_id","INT"),
+                              ("projects","github_manual","INT DEFAULT 0")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -2280,6 +2292,131 @@ class Board:
                               cooldown_seconds=None, wp_id=None):
         self._require_owner(user, pid, wp_id)
         return self.auto_reprompt_set(user, pid, enabled, cooldown_seconds)
+    def github_import(self, user, username, wp_id=None):
+        """Import a GitHub user's public repos as owner projects.
+
+        Slice 17 (Markus 2026-12-18): no token, public repos only,
+        fetched from api.github.com with pagination before anything
+        is written, so a rate limit or network error imports nothing
+        half-way and is reported honestly. Idempotent: matching by
+        stored GitHub repo id, then URL; a manually created project
+        with the repo slug/name is adopted (GitHub data added, name
+        and goal untouched). Imported projects get name/goal refreshed
+        from GitHub. One recognizable status entry per project is
+        created once and updated on re-import. No AI grants are
+        created; the owner grants access in consent as before.
+        """
+        username = str(username or "").strip()
+        if not re.fullmatch(
+                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", username):
+            raise ValueError("invalid GitHub username")
+        fetch = self.github_fetcher or github_fetch_page
+        repos = []
+        for page in range(1, 11):
+            batch = fetch(username, page)
+            if not isinstance(batch, list):
+                raise GithubImportError(
+                    "GitHub API returned an unexpected response.")
+            repos.extend(r for r in batch
+                         if isinstance(r, dict) and not r.get("private"))
+            if not batch:
+                break
+        else:
+            raise GithubImportError(
+                "More than 1000 public repositories; import stopped "
+                "before writing anything.")
+        created = updated = adopted = 0
+        imported_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.lock:
+            own = self.owner_projects(user, wp_id)
+            by_repo_id = {p["github_repo_id"]: p for p in own
+                          if p.get("github_repo_id")}
+            by_url = {p["github_url"]: p for p in own if p.get("github_url")}
+            for repo in repos:
+                name = str(repo.get("name") or "").strip()[:120]
+                url = str(repo.get("html_url") or "")
+                if not name or not url.startswith("https://github.com/"):
+                    continue
+                slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") \
+                    or "repo"
+                desc = str(repo.get("description") or "").strip()
+                goal = (desc + "\n" + url).strip()[:2000]
+                proj = by_repo_id.get(repo.get("id")) or by_url.get(url)
+                manual = bool(proj and proj.get("github_manual"))
+                if proj is None:
+                    for cand in own:
+                        if cand["slug"] == slug or cand["name"] == name:
+                            proj = cand; manual = True; break
+                if proj is None:
+                    base, cand_slug, n = slug, slug, 2
+                    while self.db.execute(
+                            "SELECT 1 FROM projects WHERE slug=?",
+                            (cand_slug,)).fetchone():
+                        cand_slug = f"{base}-{n}"; n += 1
+                    pid = self.create_project(cand_slug, name, goal, user,
+                                              owner_wp_id=wp_id)
+                    action = "github_import_create"; created += 1
+                else:
+                    pid = proj["id"]
+                    if manual:
+                        action = "github_import_adopt"; adopted += 1
+                    else:
+                        action = "github_import_update"; updated += 1
+                        self.db.execute(
+                            "UPDATE projects SET name=?,goal=? WHERE id=?",
+                            (name, goal, pid))
+                body = "\n".join([
+                    f"Repository: {url}",
+                    f"Description: {desc or '-'}",
+                    f"Language: {repo.get('language') or '-'}",
+                    f"Default branch: {repo.get('default_branch') or '-'}",
+                    f"Visibility: {repo.get('visibility') or 'public'}",
+                    "Open issues (incl. pull requests): "
+                    f"{repo.get('open_issues_count', 0)}",
+                    f"Stars: {repo.get('stargazers_count', 0)}",
+                    f"Forks: {repo.get('forks_count', 0)}",
+                    f"Last push: {repo.get('pushed_at') or '-'}",
+                    f"Archived: {'yes' if repo.get('archived') else 'no'}",
+                    f"Fork: {'yes' if repo.get('fork') else 'no'}",
+                    f"Imported at: {imported_at}",
+                ])
+                title = f"GitHub import: {repo.get('full_name') or name}"
+                row = self.db.execute(
+                    "SELECT github_entry_id FROM projects WHERE id=?",
+                    (pid,)).fetchone()
+                eid = row[0] if row else None
+                entry = self.db.execute(
+                    "SELECT id FROM entries WHERE id=? AND project_id=?",
+                    (eid, pid)).fetchone() if eid else None
+                if entry:
+                    self.db.execute(
+                        "UPDATE entries SET title=?,body=?,"
+                        "version=version+1,updated_at=? WHERE id=?",
+                        (title, body, time.time(), eid))
+                else:
+                    cur = self.db.execute(
+                        "INSERT INTO entries(project_id,sheet,title,body,"
+                        "author,priority,gate,created_at,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (pid, "status", title, body, user, "normal", "",
+                         time.time(), time.time()))
+                    eid = cur.lastrowid
+                self.db.execute(
+                    "UPDATE projects SET github_repo_id=?,github_url=?,"
+                    "github_entry_id=?,github_manual=? WHERE id=?",
+                    (repo.get("id"), url, eid, 1 if manual else 0, pid))
+                self._audit(user, action, pid, eid, url)
+                own = self.owner_projects(user, wp_id)
+                by_repo_id = {p["github_repo_id"]: p for p in own
+                              if p.get("github_repo_id")}
+                by_url = {p["github_url"]: p for p in own
+                          if p.get("github_url")}
+            self._audit(user, "github_import", None, None,
+                        f"{username}: {len(repos)} repos, {created} created, "
+                        f"{adopted} adopted, {updated} updated")
+            self._bump(); self.db.commit()
+        return {"username": username, "total": len(repos),
+                "created": created, "adopted": adopted, "updated": updated}
     def web_auto_reprompt_pause(self, user, pid, agent, paused=True,
                                 wp_id=None):
         self._require_owner(user, pid, wp_id)
@@ -2511,6 +2648,51 @@ def login_portal_url(board, proof_params, tab=None):
     if tab: params["tab"]=tab
     return board.login_portal_url+"/?"+urlencode(params)
 
+def github_fetch_page(username, page):
+    """One page of public repos from api.github.com, no token.
+
+    SSRF-safe by construction: fixed host, validated username quoted
+    into the path, redirects to any other host refused, 10s timeout.
+    Rate limits and HTTP errors raise GithubImportError with an
+    honest message instead of importing partial data.
+    """
+    url = ("https://api.github.com/users/" + quote(username, safe="")
+           + f"/repos?per_page=100&page={page}&type=owner&sort=full_name")
+    class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if urlparse(newurl).hostname != "api.github.com":
+                raise GithubImportError(
+                    "GitHub API redirect to another host refused.")
+            return super().redirect_request(req, fp, code, msg,
+                                            headers, newurl)
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "AILinux-ProjectSheets"})
+    opener = urllib.request.build_opener(_SameHostRedirect)
+    try:
+        with opener.open(req, timeout=10) as resp:
+            data = json.loads(resp.read(2_000_000).decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        remaining = e.headers.get("X-RateLimit-Remaining") if e.headers else None
+        reset = e.headers.get("X-RateLimit-Reset") if e.headers else None
+        if e.code in (403, 429) and remaining == "0":
+            when = ""
+            if reset and str(reset).isdigit():
+                when = " Try again after " + time.strftime(
+                    "%Y-%m-%d %H:%M UTC", time.gmtime(int(reset))) + "."
+            raise GithubImportError(
+                "GitHub rate limit reached (unauthenticated, "
+                "60 requests/hour)." + when)
+        if e.code == 404:
+            raise GithubImportError(
+                f"GitHub user {username} not found.")
+        raise GithubImportError(f"GitHub API error: HTTP {e.code}.")
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        raise GithubImportError(f"GitHub API unreachable: {e}")
+    if not isinstance(data, list):
+        raise GithubImportError("GitHub API returned an unexpected response.")
+    return data
+
 def redirect_origin(uri):
     """Origin of a validated OAuth redirect_uri, for CSP form-action.
 
@@ -2686,6 +2868,15 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
             f'<form method="post" action="/logout" style="display:inline">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
             "<button type=\"submit\">Sign out</button></form></p>"
+            "<h2>Import from GitHub</h2>"
+            '<form method="post" action="/web/import/github">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
+            '<label>GitHub username <input type="text" name="github_username" '
+            'maxlength="39" value="derleiti" required></label> '
+            '<button type="submit">Import public repositories</button></form>'
+            "<p>Creates one project per public repository with a GitHub "
+            "status entry. Re-running updates instead of duplicating. "
+            "No AI access is granted by the import.</p>"
             "<h2>New project</h2>"
             '<form method="post" action="/web/projects">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
@@ -3237,6 +3428,15 @@ class H(BaseHTTPRequestHandler):
                         wp_id=wp_id)
                     return self._web_redirect(
                         f"/?msg=Auto-reprompt+saved#project-{pid}")
+                if path=="/web/import/github":
+                    result=BOARD.github_import(
+                        user,body.get("github_username",""),wp_id=wp_id)
+                    return self._web_redirect(
+                        "/?msg=Imported+"
+                        f"{result['total']}+repositories+"
+                        f"({result['created']}+new,+"
+                        f"{result['adopted']}+adopted,+"
+                        f"{result['updated']}+updated)")
                 if path=="/web/auto-reprompt/pause":
                     pid=_pid()
                     paused=str(body.get("paused","true")).lower() in (

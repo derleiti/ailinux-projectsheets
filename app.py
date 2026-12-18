@@ -3336,6 +3336,21 @@ def redirect_origin(uri):
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
 
+CONSENT_HEAD = """<!doctype html><meta charset=utf-8>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProjectSheets Consent</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;
+padding:16px;line-height:1.45;overflow-wrap:anywhere}
+fieldset{min-width:0}
+label{display:block;padding:10px 4px}
+input[type=checkbox]{width:22px;height:22px;vertical-align:middle}
+input[type=text]{width:100%;box-sizing:border-box;padding:10px;font-size:16px}
+button{min-height:52px;padding:12px 22px;margin:8px 8px 8px 0;
+font-size:17px;cursor:pointer}
+</style>
+"""
+
 def consent_ui(board, request_id, consent_info=None, consent_token=""):
     """Human consent page, Slice 13 order: login first, then choose.
 
@@ -3347,8 +3362,8 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
-        return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Consent</title>"
-                f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
+        return (CONSENT_HEAD
+                + f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
     csrf=board.consent_csrf_token(request_id)
     active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
     if active and consent_info:
@@ -3400,9 +3415,7 @@ projects you select afterwards.</p>
               f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
               '<button disabled>Approve</button>'
               '<button disabled>Deny</button>')
-    return f"""<!doctype html><meta charset=utf-8>
-<title>ProjectSheets Consent</title>
-<h1>AILinux ProjectSheets — Consent</h1>
+    return (CONSENT_HEAD + f"""<h1>AILinux ProjectSheets — Consent</h1>
 <p>An AI wants to connect. Check carefully what you are approving.
 One consent = one revocable agent identity, no silent expansion.
 Grants are created only by your decision, and only for the projects
@@ -3422,7 +3435,7 @@ of your own that you select.</p>
 with your AILinux account (registration may require an invite code).
 The same WordPress user controls the web UI and the AI grants. There
 is no password field here, and the AI never sees a password.</p>
-{form}""".encode()
+{form}""").encode()
 
 def login_ui(board):
     """Owner login page. No password form: the button goes to the

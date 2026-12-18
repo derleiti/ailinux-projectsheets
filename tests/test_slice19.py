@@ -11,7 +11,7 @@ import app
 class ToolAnnotations(unittest.TestCase):
     def test_every_tool_has_annotations(self):
         tools = app.mcp_tools_list()
-        self.assertEqual(len(tools), 39)
+        self.assertEqual(len(tools), 40)
         for t in tools:
             a = t["annotations"]
             for k in ("readOnlyHint","destructiveHint",
@@ -50,7 +50,7 @@ class ToolAnnotations(unittest.TestCase):
             "jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
         self.assertEqual(status, 200)
         tools = body["result"]["tools"]
-        self.assertEqual(len(tools), 39)
+        self.assertEqual(len(tools), 40)
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIn("annotations", t)

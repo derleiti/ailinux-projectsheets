@@ -140,7 +140,7 @@ class Slice4FollowupsBudgets(unittest.TestCase):
                      "board_followup_approve","board_followup_complete",
                      "board_followup_discard","board_budget_status","board_budget_set"):
             self.assertIn(name,TOOLS)
-        self.assertEqual(39,len(TOOLS))
+        self.assertEqual(40,len(TOOLS))
         fid=self.store(prompt="<script>alert(1)</script> weiter",title="Titel <b>")
         page=web_ui(self.b,user='markus').decode()
         self.assertIn("Follow-up prompt store",page)

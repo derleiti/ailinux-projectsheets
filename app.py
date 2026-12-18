@@ -29,6 +29,12 @@ import base64, hashlib, hmac, html, json, os, re, secrets, shutil, sqlite3, subp
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode, quote
+from datetime import datetime, timezone
+try:
+    from zoneinfo import ZoneInfo
+    BERLIN_TZ = ZoneInfo("Europe/Berlin")
+except Exception:  # pragma: no cover - tzdata missing
+    BERLIN_TZ = timezone.utc
 
 BASE_URL = os.environ.get("PROJECTSHEETS_BASE_URL", "https://projectsheets.ailinux.me").rstrip("/")
 RESOURCE_URL = BASE_URL + "/v1/mcp"
@@ -3336,22 +3342,313 @@ def redirect_origin(uri):
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
 
-CONSENT_HEAD = """<!doctype html><meta charset=utf-8>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ProjectSheets Consent</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;
-padding:16px;line-height:1.45;overflow-wrap:anywhere}
-fieldset{min-width:0}
-label{display:block;padding:10px 4px}
+# --- Web UI (Slice 23: tabs, highlights, cards; server-rendered,
+# no JavaScript, no external assets, so the strict CSP stays as is).
+# Every page shares one inline stylesheet. Tabs are plain links with
+# query parameters (?tab=todo&project=1), deep-linkable and testable.
+# Theme system (Slice 24): Light / Dark / System plus curated
+# palettes. Random only ever picks another curated palette, never
+# raw random colors, so contrast stays guaranteed (pinned by tests:
+# text, muted, links, accent and badge pairs all >= 4.5:1).
+THEME_MODES = ("system", "light", "dark")
+THEME_COOKIE = "ps_theme"
+THEME_CSRF_COOKIE = "ps_theme_csrf"
+THEME_MAX_AGE = 365 * 24 * 3600
+_SEMANTIC_LIGHT = {"gate": "#7a3e00", "gate-bg": "#fff2df",
+    "crit": "#8f1616", "crit-bg": "#fde8e8", "high": "#7a3e00",
+    "high-bg": "#fff2df", "ok": "#0f5c26", "ok-bg": "#e4f4e8",
+    "info": "#174a7c", "info-bg": "#e3eefb", "radius": "14px",
+    "shadow": "0 1px 3px rgba(16,32,48,.10)"}
+_SEMANTIC_DARK = {"gate": "#ffcf87", "gate-bg": "#3a2c12",
+    "crit": "#ffb3b3", "crit-bg": "#3d1717", "high": "#ffcf87",
+    "high-bg": "#3a2c12", "ok": "#9fe3ae", "ok-bg": "#17351f",
+    "info": "#b9d6f5", "info-bg": "#1b3350", "radius": "14px",
+    "shadow": "none"}
+def _pal(label, light, dark):
+    keys = ("bg surface surface2 text muted border accent accent2 "
+            "on-accent on-accent2 top1 top2").split()
+    return {"label": label,
+            "light": dict(zip(keys, light.split())),
+            "dark": dict(zip(keys, dark.split()))}
+THEME_PALETTES = {
+ "ailinux": _pal("AILinux Teal",
+   "#eef1f6 #ffffff #f6f8fb #17202b #526276 #cbd6e2 #0b6e6e #0a4f7c #ffffff #ffffff #0a2e4a #0b6e6e",
+   "#0e141c #17212e #1d2938 #e8eef5 #a7b6c6 #2c3c4f #2bb3a3 #5aa9e6 #06231f #07182b #07182b #0b4f4a"),
+ "ocean": _pal("Ocean Blue",
+   "#eaf3fb #ffffff #eef6fd #10243a #425b73 #bfd4ea #075e9e #0b4f7c #ffffff #ffffff #06345e #075e9e",
+   "#081726 #10253c #163350 #e6f2fc #a9c3da #294a68 #38b6e8 #7cc4ff #04263a #06233f #04101f #0a3d66"),
+ "violet": _pal("Violet",
+   "#f3eefb #ffffff #f7f2fd #241536 #5b4a73 #d8cbed #6d28a8 #8a1c7c #ffffff #ffffff #2d1454 #6d28a8",
+   "#160f24 #221737 #2d1f47 #f1eafd #c4b5dd #423064 #b78cff #f0a6e0 #24103f #38102f #12081f #3d1a66"),
+ "forest": _pal("Forest",
+   "#edf5ec #ffffff #f0f7ef #16281a #465c4a #c4d8c6 #1e6b34 #7a4a00 #ffffff #ffffff #123d22 #1e6b34",
+   "#0c1a10 #15271a #1c3322 #eaf5ec #a9c8ae #2c4a33 #5fce7d #d9b45c #0a2a14 #332200 #07150b #174d28"),
+ "sunset": _pal("Sunset",
+   "#fdf0e6 #ffffff #fdf4ec #331a0d #6b4a38 #eccdb8 #9a3b00 #8a1c1c #ffffff #ffffff #571f00 #9a3b00",
+   "#211109 #331a0d #422414 #fdeedd #dcb79e #5c3a22 #ff9a4d #ffc46b #381a00 #382300 #1a0d05 #6b2d00"),
+ "rose": _pal("Rose",
+   "#fdeef3 #ffffff #fdf2f6 #33131f #6e4453 #eec7d4 #a4134d #6d28a8 #ffffff #ffffff #57082a #a4134d",
+   "#220d16 #331522 #421d2e #fdeaf1 #dfaec0 #5c2c40 #ff7aa8 #c9a7ff #3a0a1e #24103f #18060f #6b1236"),
+ "slate": _pal("Slate",
+   "#eceff3 #ffffff #f3f5f8 #1c2530 #4c5a6a #cbd3dd #334155 #0f4c81 #ffffff #ffffff #111827 #334155",
+   "#0d1117 #171e28 #1f2937 #e6edf3 #a8b6c4 #303c4c #94a3b8 #7cc4ff #111827 #06233f #05080d #1f2937"),
+ "citrus": _pal("Citrus",
+   "#f4f7e6 #ffffff #f7faee #26300f #55613c #d3ddb4 #4d6300 #0b6e6e #ffffff #ffffff #2f3d00 #4d6300",
+   "#161c08 #222b10 #2c3816 #f2f7df #c2cf9a #42502a #b5d94e #5fd3c6 #263300 #06302a #0e1404 #374d00"),
+}
+DEFAULT_THEME = ("system", "ailinux")
+def parse_theme(value):
+    """Cookie/form value -> (mode, palette); invalid -> default."""
+    mode, _, palette = str(value or "").partition(":")
+    if mode not in THEME_MODES:
+        mode = DEFAULT_THEME[0]
+    if palette not in THEME_PALETTES:
+        palette = DEFAULT_THEME[1]
+    return mode, palette
+def theme_cookie_value(mode, palette):
+    mode, palette = parse_theme(f"{mode}:{palette}")
+    return f"{mode}:{palette}"
+def random_palette(current):
+    """Another curated palette, never the current one."""
+    choices = [k for k in THEME_PALETTES if k != current]
+    return secrets.choice(choices)
+def validate_return_to(value):
+    """Internal return path only; anything else falls back to /."""
+    value = str(value or "")
+    if (len(value) > 500 or not value.startswith("/")
+            or value.startswith("//") or "\\" in value
+            or any(ord(c) < 32 for c in value)):
+        return "/"
+    parsed = urlparse(value)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    if parsed.path not in ("/", "/index.html", "/login",
+                           "/oauth/consent", "/web/source"):
+        return "/"
+    return parsed.path + (("?" + parsed.query) if parsed.query else "")
+def theme_csrf_token(board, cookie_value):
+    return hmac.new(board._consent_secret().encode(),
+                    ("theme-csrf:" + str(cookie_value)).encode(),
+                    hashlib.sha256).hexdigest()
+def _theme_vars(palette, scheme):
+    merged = dict(_SEMANTIC_LIGHT if scheme == "light"
+                  else _SEMANTIC_DARK)
+    merged.update(THEME_PALETTES[palette][scheme])
+    return "".join(f"--{k}:{v};" for k, v in merged.items())
+def theme_css(mode, palette):
+    mode, palette = parse_theme(f"{mode}:{palette}")
+    if mode == "dark":
+        return (":root{color-scheme:dark;"
+                + _theme_vars(palette, "dark") + "}")
+    light = (":root{color-scheme:"
+             + ("light dark" if mode == "system" else "light") + ";"
+             + _theme_vars(palette, "light") + "}")
+    if mode == "system":
+        light += ("@media (prefers-color-scheme:dark){:root{"
+                  + _theme_vars(palette, "dark") + "}}")
+    return light
+def _theme_form(theme, return_to, in_header=True):
+    mode, palette = parse_theme(f"{theme[0]}:{theme[1]}")
+    csrf = theme[2]
+    modes = "".join(
+        f'<option value="{m}"{" selected" if m == mode else ""}>'
+        f'{m.capitalize()}</option>' for m in THEME_MODES)
+    palettes = "".join(
+        f'<option value="{k}"{" selected" if k == palette else ""}>'
+        f'{html.escape(v["label"])}</option>'
+        for k, v in THEME_PALETTES.items())
+    form = (
+        '<form class="theme-form" method="post" action="/theme" '
+        'aria-label="Theme">'
+        f'<input type="hidden" name="csrf_token" '
+        f'value="{html.escape(csrf, quote=True)}">'
+        f'<input type="hidden" name="return_to" '
+        f'value="{html.escape(validate_return_to(return_to), quote=True)}">'
+        f'<label>Mode <select name="mode">{modes}</select></label>'
+        f'<label>Colors <select name="palette">{palettes}</select></label>'
+        '<button type="submit" name="action" value="apply">Apply</button>'
+        '<button type="submit" name="action" value="random">'
+        '&#127922; Random colors</button></form>')
+    if not in_header:
+        return form
+    label = THEME_PALETTES[palette]["label"]
+    return (f'<details class="themebox"><summary>Theme: '
+            f'{mode.capitalize()} &middot; {html.escape(label)}'
+            f'</summary>{form}</details>')
+UI_CSS = """
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;
+background:var(--bg);color:var(--text);line-height:1.5;overflow-wrap:anywhere}
+a{color:var(--accent2)}a:focus-visible,button:focus-visible,
+input:focus-visible,select:focus-visible,textarea:focus-visible,
+summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.topbar{background:linear-gradient(120deg,var(--top1),var(--top2));color:#fff;
+padding:14px 20px}
+.topbar-in{max-width:1180px;margin:0 auto;display:flex;flex-wrap:wrap;
+gap:10px 18px;align-items:center;justify-content:space-between}
+.brand{display:flex;gap:12px;align-items:center;color:#fff;text-decoration:none}
+.brand-mark{font-size:26px;line-height:1;background:rgba(255,255,255,.16);
+border-radius:10px;padding:8px 10px}
+.brand h1{font-size:21px;margin:0}.brand small{display:block;opacity:.85;
+font-size:13px;font-weight:400}
+.userbox{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:14px}
+.userchip{background:rgba(255,255,255,.16);border-radius:999px;padding:6px 12px}
+.wrap{max-width:1180px;margin:0 auto;padding:18px 16px 48px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;padding:4px 2px 12px}
+.tabs a{flex:0 0 auto;text-decoration:none;color:var(--text);
+background:var(--surface);border:1px solid var(--border);
+border-radius:999px;padding:9px 15px;font-weight:600;min-height:44px;
+display:inline-flex;align-items:center;gap:8px}
+.tabs a[aria-current="page"]{background:var(--accent);color:var(--on-accent);
+border-color:var(--accent)}
+.count{background:var(--surface2);border:1px solid var(--border);
+border-radius:999px;padding:0 8px;font-size:13px}
+.tabs a[aria-current="page"] .count{background:rgba(127,127,127,.25);
+border-color:transparent;color:inherit}
+.count.alert{background:var(--gate-bg);color:var(--gate);
+border-color:var(--gate);font-weight:700}
+h2{font-size:20px;margin:6px 0 10px}h3{font-size:16px;margin:0 0 8px}
+.muted{color:var(--muted)}.small{font-size:13px}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+.stats{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+margin-bottom:16px}
+.stat{background:var(--surface);border:1px solid var(--border);
+border-radius:var(--radius);padding:14px 16px;box-shadow:var(--shadow);
+text-decoration:none;color:var(--text);display:block}
+.stat .num{font-size:30px;font-weight:800;line-height:1.1}
+.stat .lbl{color:var(--muted);font-size:14px}
+.stat.hot{border-color:var(--gate);background:var(--gate-bg)}
+.stat.hot .num{color:var(--gate)}
+.card{background:var(--surface);border:1px solid var(--border);
+border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);
+margin-bottom:14px}
+.card>h2,.card>h3{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.notice{border-left:5px solid var(--accent);background:var(--info-bg);
+border-radius:10px;padding:12px 16px;margin-bottom:14px;font-weight:600}
+.badge{display:inline-block;border-radius:999px;padding:1px 10px;
+font-size:12.5px;font-weight:700;border:1px solid var(--border);
+background:var(--surface2);color:var(--muted);vertical-align:middle}
+.badge.gate{background:var(--gate-bg);color:var(--gate);border-color:var(--gate)}
+.badge.critical{background:var(--crit-bg);color:var(--crit);border-color:var(--crit)}
+.badge.high{background:var(--high-bg);color:var(--high);border-color:var(--high)}
+.badge.blocked{background:var(--crit-bg);color:var(--crit);border-color:var(--crit)}
+.badge.done{background:var(--ok-bg);color:var(--ok);border-color:var(--ok)}
+.badge.open{background:var(--info-bg);color:var(--info);border-color:var(--info)}
+.entry{background:var(--surface);border:1px solid var(--border);
+border-left:6px solid var(--border);border-radius:12px;padding:13px 16px;
+margin-bottom:10px;box-shadow:var(--shadow)}
+.entry.is-gate{border-left-color:var(--gate)}
+.entry.is-critical{border-left-color:var(--crit)}
+.entry.is-high{border-left-color:var(--high)}
+.entry h3{margin:4px 0 6px;font-size:16.5px}
+.entry .meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.entry .body{white-space:pre-wrap;margin:8px 0}
+.entry details{margin-top:8px}
+summary{cursor:pointer;font-weight:600;padding:8px 2px;min-height:40px}
+pre{white-space:pre-wrap;background:var(--surface2);border:1px solid var(--border);
+border-radius:10px;padding:12px;overflow-x:auto;font-size:13.5px}
+code{background:var(--surface2);border:1px solid var(--border);
+border-radius:6px;padding:1px 6px;overflow-wrap:anywhere}
+.mcp-url{display:block;font-size:16px;padding:12px 14px;margin:10px 0;
+background:var(--surface2);border:1px dashed var(--accent);border-radius:10px}
+form.inline{display:inline}
+.field{display:block;margin:10px 0}.field>span{display:block;font-weight:600;
+margin-bottom:4px}
+input[type=text],input[type=number],input[type=search],select,textarea{
+width:100%;max-width:560px;padding:10px 12px;font-size:16px;
+border:1px solid var(--border);border-radius:10px;background:var(--surface);
+color:var(--text)}
+textarea{max-width:760px}
 input[type=checkbox]{width:22px;height:22px;vertical-align:middle}
-input[type=text]{width:100%;box-sizing:border-box;padding:10px;font-size:16px}
-button{min-height:52px;padding:12px 22px;margin:8px 8px 8px 0;
-font-size:17px;cursor:pointer}
-</style>
+button,.btn{display:inline-flex;align-items:center;min-height:44px;
+padding:10px 18px;margin:6px 8px 6px 0;font-size:15.5px;font-weight:700;
+border-radius:10px;border:1px solid var(--accent);background:var(--accent);
+color:var(--on-accent);cursor:pointer;text-decoration:none}
+button.ghost,.btn.ghost{background:transparent;color:var(--accent2);
+border-color:var(--border)}
+button[name=approved]{min-height:52px;font-size:17px}
+button.danger{background:transparent;color:var(--crit);border-color:var(--crit)}
+.topbar button{background:rgba(255,255,255,.16);border-color:transparent;
+color:#fff;min-height:40px}
+fieldset{border:1px solid var(--border);border-radius:12px;min-width:0;
+margin:12px 0}legend{font-weight:700;padding:0 8px}
+label.check{display:block;padding:10px 6px}
+.project-card h3{font-size:18px}
+.project-card .goal{color:var(--muted);margin:4px 0 10px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
+.chips a{text-decoration:none;border:1px solid var(--border);
+background:var(--surface);color:var(--text);border-radius:999px;
+padding:8px 14px;min-height:40px;display:inline-flex;align-items:center}
+.chips a[aria-current="true"]{background:var(--accent2);color:var(--on-accent2);
+border-color:var(--accent2)}
+ul.plain{list-style:none;padding:0;margin:0}
+ul.plain li{padding:10px 0;border-bottom:1px solid var(--border)}
+ul.plain li:last-child{border-bottom:none}
+.empty{border:1px dashed var(--border);border-radius:12px;padding:18px;
+color:var(--muted);background:var(--surface);margin-bottom:14px}
+footer{color:var(--muted);font-size:13px;text-align:center;padding:20px}
+@media (max-width:720px){.tabs{flex-wrap:wrap;overflow-x:visible}
+.tabs a{padding:8px 11px;font-size:14.5px}.wrap{padding:12px 10px 40px}
+.brand h1{font-size:18px}.stat .num{font-size:24px}
+button,.btn{width:auto}input[type=text],select,textarea{max-width:none}}
+.themebox{position:relative}.themebox summary{color:#fff;font-weight:700;background:rgba(255,255,255,.16);border-radius:999px;padding:7px 14px;min-height:40px;display:inline-flex;align-items:center}
+.theme-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-top:10px}.theme-form label{font-size:13px;font-weight:700}
+.theme-form select{width:auto;min-height:42px;padding:7px 9px;font-size:15px}.theme-form button{min-height:42px;margin:0}
+.topbar .theme-form{background:var(--surface);color:var(--text);border-radius:12px;padding:12px;box-shadow:var(--shadow)}
 """
 
-def consent_ui(board, request_id, consent_info=None, consent_token=""):
+def _page_head(title, theme=None):
+    _t = theme or (*DEFAULT_THEME, "")
+    mode, palette = parse_theme(f"{_t[0]}:{_t[1]}")
+    return ("<!doctype html><html lang=\"en\" "
+            f'data-theme-mode="{mode}" data-theme-palette="{palette}">'
+            "<head><meta charset=utf-8>"
+            "<meta name=\"viewport\" content=\"width=device-width, "
+            "initial-scale=1\">"
+            f"<title>{html.escape(title)}</title>"
+            f"<style>{theme_css(mode, palette)}{UI_CSS}</style></head>")
+
+# Consent keeps its exact flow/fields; only the shared styling applies.
+CONSENT_HEAD = _page_head("ProjectSheets Consent")
+
+def _shell(title, body, user=None, csrf="", theme=None,
+           return_to="/"):
+    """Branded page frame: header, signed-in user, sign-out."""
+    if user:
+        userbox = (f'<span class="userchip">Signed in as '
+                   f'{html.escape(user)}</span>'
+                   '<form class="inline" method="post" action="/logout">'
+                   f'<input type="hidden" name="csrf_token" '
+                   f'value="{html.escape(csrf, quote=True)}">'
+                   '<button type="submit">Sign out</button></form>')
+    else:
+        userbox = '<a class="btn ghost" href="/login">Sign in</a>'
+    theme = theme or (*DEFAULT_THEME, "")
+    return (_page_head(title, theme)
+            + '<body><header class="topbar"><div class="topbar-in">'
+            '<a class="brand" href="/"><span class="brand-mark" '
+            'aria-hidden="true">&#9670;</span><span>'
+            '<h1>AILinux ProjectSheets</h1>'
+            '<small>Projects, tasks and AI teamwork at a glance</small>'
+            '</span></a>'
+            f'<div class="userbox">'
+            f'{_theme_form(theme, return_to)}{userbox}</div>'
+            '</div></header>'
+            f'<main class="wrap">{body}</main>'
+            '<footer>AILinux ProjectSheets &middot; stay ahead, '
+            'stay ailinux</footer></body></html>')
+
+def _error_page(title, heading, message, back="/",
+                label="Back to ProjectSheets", theme=None,
+                return_to="/"):
+    body = (f'<section class="card"><h2>{html.escape(heading)}</h2>'
+            f'<p>{html.escape(message)}</p>'
+            f'<p><a class="btn" href="{html.escape(back, quote=True)}">'
+            f'{html.escape(label)}</a></p></section>')
+    return _shell(title, body, theme=theme,
+                  return_to=return_to).encode()
+def consent_ui(board, request_id, consent_info=None, consent_token="",
+               theme=None):
     """Human consent page, Slice 13 order: login first, then choose.
 
     Unauthenticated: client/agent/role/scope only, NO project names or
@@ -3362,8 +3659,10 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
-        return (CONSENT_HEAD
-                + f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
+        return _error_page("ProjectSheets Consent", "Consent", str(e),
+                           theme=theme,
+                           return_to="/oauth/consent?"
+                           + urlencode({"request_id": request_id}))
     csrf=board.consent_csrf_token(request_id)
     active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
     if active and consent_info:
@@ -3392,7 +3691,7 @@ selection, no grant):</p>
 maxlength="120" placeholder="Project name"></label>
 </fieldset>
 <button type="submit" name="approved" value="true">Approve</button>
-<button type="submit" name="approved" value="false">Deny</button>
+<button type="submit" class="danger" name="approved" value="false">Deny</button>
 </form>"""
     elif active:
         form=f"""<form method="post" action="/oauth/consent/login-start">
@@ -3406,7 +3705,7 @@ belong to the AILinux account you sign in with, and only to the
 projects you select afterwards.</p>
 <button type="submit" name="tab" value="login">Sign in via login.ailinux.me</button>
 <button type="submit" name="tab" value="register">Create an account</button>
-<button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Directly via WordPress (fallback)</button>
+<button type="submit" class="ghost" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Directly via WordPress (fallback)</button>
 </form>"""
     else:
         form=('<p>The live proof is not configured yet, or this request '
@@ -3415,7 +3714,7 @@ projects you select afterwards.</p>
               f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
               '<button disabled>Approve</button>'
               '<button disabled>Deny</button>')
-    return (CONSENT_HEAD + f"""<h1>AILinux ProjectSheets — Consent</h1>
+    body = f"""<section class="card"><h2>Consent: connect an AI</h2>
 <p>An AI wants to connect. Check carefully what you are approving.
 One consent = one revocable agent identity, no silent expansion.
 Grants are created only by your decision, and only for the projects
@@ -3435,33 +3734,34 @@ of your own that you select.</p>
 with your AILinux account (registration may require an invite code).
 The same WordPress user controls the web UI and the AI grants. There
 is no password field here, and the AI never sees a password.</p>
-{form}""").encode()
+{form}</section>"""
+    return _shell("ProjectSheets Consent", body, theme=theme,
+                  return_to="/oauth/consent?"
+                  + urlencode({"request_id": request_id})).encode()
 
-def login_ui(board):
+def login_ui(board, theme=None):
     """Owner login page. No password form: the button goes to the
     AILinux WordPress proof page, which returns a signed assertion
     bound to this one-time challenge (purpose projectsheets_web_login)."""
     try:
         start = board.web_login_start()
     except PermissionError as e:
-        return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Login</title>"
-                "<h1>AILinux ProjectSheets — Login</h1>"
-                f"<p>{html.escape(str(e))}</p>"
-                '<p><a href="/">Back to the board</a></p>').encode()
+        return _error_page("ProjectSheets Login",
+                           "AILinux ProjectSheets — Login", str(e),
+                           label="Back to the board", theme=theme,
+                           return_to="/login")
     proof_params=[("projectsheets_login",start["challenge"]),
                   ("projectsheets_csrf",start["csrf_token"])]
     portal=html.escape(login_portal_url(board,proof_params))
     portal_register=html.escape(login_portal_url(board,proof_params,tab="register"))
-    form = f"""<p><a href="{portal}"><button type="button">Sign in via login.ailinux.me</button></a>
-<a href="{portal_register}"><button type="button">Create an AILinux account</button></a></p>
+    form = f"""<p><a class="btn" href="{portal}">Sign in via login.ailinux.me</a>
+<a class="btn ghost" href="{portal_register}">Create an AILinux account</a></p>
 <form method="get" action="{html.escape(board.wordpress_site_url)}/">
 <input type="hidden" name="projectsheets_login" value="{html.escape(start['challenge'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(start['csrf_token'])}">
-<button type="submit">Directly via WordPress (fallback)</button>
+<button type="submit" class="ghost">Directly via WordPress (fallback)</button>
 </form>"""
-    return f"""<!doctype html><meta charset=utf-8>
-<title>ProjectSheets Login</title>
-<h1>AILinux ProjectSheets — Login</h1>
+    body = f"""<section class="card"><h2>AILinux ProjectSheets — Login</h2>
 <p>Signing in or creating an account runs through login.ailinux.me
 with your AILinux account (registration may require an invite code).
 WordPress then confirms your identity server-side and ProjectSheets
@@ -3469,11 +3769,14 @@ sets its own session. There is no password field here. You only see
 and write your own projects; every write needs a session plus a
 CSRF token.</p>
 {form}
-<p><a href="/">Back to the board</a></p>""".encode()
+<p><a href="/">Back to the board</a></p></section>"""
+    return _shell("ProjectSheets Login", body, theme=theme,
+                  return_to="/login").encode()
 
 UI_LABELS = {
-    "ziele": "goals", "implementierung": "implementation",
-    "folgeprompts": "follow-up prompts",
+    "ziele": "Goals", "status": "Status", "todo": "Tasks",
+    "design": "Design", "implementierung": "Implementation",
+    "chat": "Chat", "folgeprompts": "Prompts", "audit": "Audit",
     "offen": "open", "geclaimt": "claimed", "in_arbeit": "in progress",
     "blockiert": "blocked", "erledigt": "done", "verworfen": "discarded",
     "niedrig": "low", "hoch": "high", "kritisch": "critical",
@@ -3492,16 +3795,17 @@ def connect_ai_ui():
     ChatGPT consent is proven but the full connect is pending, the
     others are simulated in tests, not yet proven with a real
     account, so they are marked untested."""
-    return f"""<h2>Connect your AI</h2>
-<p>MCP server URL (exact, including the path):
-<code>{html.escape(RESOURCE_URL)}</code></p>
+    return f"""<section class="card"><h2>Connect your AI</h2>
+<p class="muted">MCP server URL (exact, including the path) — copy
+this into your AI client:</p>
+<code class="mcp-url">{html.escape(RESOURCE_URL)}</code>
 <p>Every AI connects the same way: add the URL above as a custom
 MCP connector, sign in with your AILinux account on the consent
 page, then choose your own projects and approve. No client ID and
 no password for the AI. Grants belong to your AILinux account, one
 revocable identity per AI, and you can revoke every grant below at
 any time.</p>
-<ul>
+<ul class="plain">
 <li><strong>ChatGPT</strong> (consent proven, full connect pending):
 Settings, Connectors, add a custom connector with the URL above.</li>
 <li><strong>Grok</strong> (untested): grok.com, Connectors, New
@@ -3516,30 +3820,245 @@ the URL above, authentication OAuth 2.1 (auto-detect).</li>
 <li><strong>Other MCP clients</strong> (untested): remote/streamable
 HTTP server with the URL above; OAuth discovery, dynamic client
 registration and PKCE are supported.</li>
-</ul>"""
+</ul></section>"""
+
 
 def _fmt_ts(ts):
+    # Web UI shows Europe/Berlin (CET/CEST); DB and MCP keep epoch.
     if not ts:
         return "-"
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    return datetime.fromtimestamp(
+        ts, timezone.utc).astimezone(BERLIN_TZ).strftime(
+            "%Y-%m-%d %H:%M %Z")
 
-def source_section_ui(board, p, csrf, hidden):
-    """Sourcecode section on the project page (owner's own projects
-    only; web_ui lists nothing else). Read-only mirror status, sync
-    button and README. Editing arrives in a later slice as
-    branch/PR, never as direct writes here."""
+def _hidden(**kw):
+    return "".join(
+        f'<input type="hidden" name="{k}" '
+        f'value="{html.escape(str(v), quote=True)}">'
+        for k, v in kw.items())
+
+# Tab key -> label. Sheet tabs reuse the sheet key itself so URLs stay
+# meaningful (?tab=todo). Order = what a human checks first.
+UI_TABS = [("overview", "Overview"), ("projects", "Projects"),
+           ("todo", "Tasks"), ("status", "Status"),
+           ("ziele", "Goals"), ("design", "Design"),
+           ("implementierung", "Implementation"),
+           ("folgeprompts", "Prompts"), ("chat", "Chat"),
+           ("audit", "Audit"), ("source", "Source code"),
+           ("connect", "Connect AI"), ("settings", "Settings")]
+UI_TAB_KEYS = {k for k, _ in UI_TABS}
+OPEN_STATUSES = ("offen", "geclaimt", "in_arbeit", "blockiert")
+
+def _tab_url(tab, project_id=None, q=""):
+    params = {"tab": tab}
+    if project_id:
+        params["project"] = project_id
+    if q:
+        params["q"] = q
+    return "/?" + urlencode(params)
+
+def _badge(text, kind=""):
+    cls = f"badge {kind}".strip()
+    return f'<span class="{cls}">{html.escape(text)}</span>'
+
+def _entry_badges(e, project_name=""):
+    out = [_badge(f"#{e['id']}"),
+           _badge(_label(e["sheet"]))]
+    status = e["status"]
+    kind = ("done" if status == "erledigt" else
+            "blocked" if status == "blockiert" else
+            "open" if status in OPEN_STATUSES else "")
+    out.append(_badge(_label(status), kind))
+    if e["priority"] in ("hoch", "kritisch"):
+        out.append(_badge(_label(e["priority"]) + " priority",
+                          "critical" if e["priority"] == "kritisch"
+                          else "high"))
+    elif e["priority"] != "normal":
+        out.append(_badge(_label(e["priority"]) + " priority"))
+    if e["gate"]:
+        out.append(_badge("Gate: waiting for you (" + e["gate"] + ")",
+                          "gate"))
+    if project_name:
+        out.append(_badge(project_name))
+    return "".join(out)
+
+def _truncate(text, limit=300):
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text, False
+    return text[:limit].rsplit(" ", 1)[0] + " …", True
+
+def _entry_card(board, e, csrf, project_name=""):
+    """One entry as a readable card: title first, badges, short text,
+    full text and edit/delete behind <details> (no text walls)."""
+    claim = board.db.execute(
+        "SELECT agent FROM claims WHERE entry_id=? AND active=1",
+        (e["id"],)).fetchone()
+    neg = board.db.execute(
+        "SELECT * FROM negotiations WHERE entry_id=? "
+        "ORDER BY id DESC LIMIT 1", (e["id"],)).fetchone()
+    bids = ""
+    if neg:
+        rows_b = board.db.execute(
+            "SELECT agent,confidence FROM bids WHERE negotiation_id=? "
+            "ORDER BY confidence DESC", (neg["id"],)).fetchall()
+        bids = (f" negotiation:{html.escape(neg['status'])}/"
+                f"{html.escape(neg['decision_rule'])}"
+                + (" bids:" + ",".join(
+                    f"{html.escape(b[0])}({b[1]:.2f})" for b in rows_b)
+                   if rows_b else ""))
+    cls = "entry"
+    if e["gate"] and e["status"] in OPEN_STATUSES:
+        cls += " is-gate"
+    elif e["priority"] == "kritisch":
+        cls += " is-critical"
+    elif e["priority"] == "hoch":
+        cls += " is-high"
+    when = _fmt_ts(e["updated_at"] or e["created_at"])
+    out = [f'<article class="{cls}"><div class="meta">'
+           f'{_entry_badges(e, project_name)}</div>'
+           f'<h3>{html.escape(e["title"])}</h3>'
+           f'<p class="muted small">by {html.escape(e["author"])}'
+           f'{" · claimed by " + html.escape(claim[0]) if claim else ""}'
+           f' · updated {when}{bids}</p>']
+    short, cut = _truncate(e["body"])
+    if short:
+        out.append(f'<p class="body">{html.escape(short)}</p>')
+    if cut or e["evidence"]:
+        out.append("<details><summary>Full text"
+                   + (" and evidence" if e["evidence"] else "")
+                   + "</summary>")
+        if cut:
+            out.append(f'<p class="body">{html.escape(e["body"] or "")}</p>')
+        if e["evidence"]:
+            out.append(f'<p class="body"><strong>Evidence:</strong> '
+                       f'{html.escape(e["evidence"])}</p>')
+        out.append("</details>")
+    out.append(
+        f'<details><summary>Edit entry #{e["id"]}</summary>'
+        '<form method="post" action="/web/entries/update">'
+        + _hidden(csrf_token=csrf, entry_id=e["id"],
+                  version=e["version"])
+        + f'<label class="field"><span>Sheet</span>'
+          f'<select name="sheet">{_options(STANDARD_SHEETS, e["sheet"])}</select></label>'
+          f'<label class="field"><span>Title</span>'
+          f'<input type="text" name="title" maxlength="300" required '
+          f'value="{html.escape(e["title"], quote=True)}"></label>'
+          f'<label class="field"><span>Priority</span>'
+          f'<select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label>'
+          f'<label class="field"><span>Status</span>'
+          f'<select name="status">{_options(sorted(STATUSES), e["status"])}</select></label>'
+          f'<label class="field"><span>Gate (empty = no gate)</span>'
+          f'<input type="text" name="gate" maxlength="120" '
+          f'value="{html.escape(e["gate"] or "", quote=True)}"></label>'
+          f'<label class="field"><span>Text</span>'
+          f'<textarea name="body" rows="4">{html.escape(e["body"] or "")}</textarea></label>'
+          f'<label class="field"><span>Evidence</span>'
+          f'<textarea name="evidence" rows="2">{html.escape(e["evidence"] or "")}</textarea></label>'
+          '<label class="field"><span>Reason (only when discarded)</span>'
+          '<input type="text" name="reason" maxlength="500"></label>'
+          '<button type="submit">Save entry</button></form>'
+          '<form method="post" action="/web/entries/delete">'
+        + _hidden(csrf_token=csrf, entry_id=e["id"])
+        + '<label class="check"><input type="checkbox" name="confirm" '
+          'value="1" required> Delete entry permanently</label>'
+          '<button type="submit" class="danger">Delete entry</button>'
+          '</form></details></article>')
+    return "".join(out)
+
+def _project_options(projects, selected_id):
+    return "".join(
+        f'<option value="{p["id"]}"'
+        f'{" selected" if p["id"] == selected_id else ""}>'
+        f'{html.escape(p["name"])}</option>' for p in projects)
+
+def _new_entry_form(projects, csrf, selected_id, sheet="todo"):
+    if not projects:
+        return ""
+    return ('<section class="card"><h3>New entry</h3>'
+            '<p class="muted small">A task, status note or prompt for '
+            'the selected project. A gate entry waits for your '
+            'decision and cannot be closed by an AI.</p>'
+            '<form method="post" action="/web/entries">'
+            + _hidden(csrf_token=csrf)
+            + '<label class="field"><span>Project</span>'
+              f'<select name="project_id">'
+              f'{_project_options(projects, selected_id)}</select></label>'
+              '<label class="field"><span>Sheet</span>'
+              f'<select name="sheet">{_options(STANDARD_SHEETS, sheet)}</select></label>'
+              '<label class="field"><span>Title</span>'
+              '<input type="text" name="title" maxlength="300" required></label>'
+              '<label class="field"><span>Priority</span>'
+              f'<select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label>'
+              '<label class="field"><span>Gate (optional, e.g. merge_deploy)</span>'
+              '<input type="text" name="gate" maxlength="120"></label>'
+              '<label class="field"><span>Text</span>'
+              '<textarea name="body" rows="3"></textarea></label>'
+              '<button type="submit">Create entry</button>'
+              '</form></section>')
+
+def _chat_form(projects, csrf, selected_id):
+    if not projects:
+        return ""
+    return ('<section class="card"><h3>Post to group chat</h3>'
+            '<form method="post" action="/web/chat">'
+            + _hidden(csrf_token=csrf)
+            + '<label class="field"><span>Project</span>'
+              f'<select name="project_id">'
+              f'{_project_options(projects, selected_id)}</select></label>'
+              '<label class="field"><span>Chat message</span>'
+              f'<textarea name="body" rows="3" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label>'
+              '<label class="field"><span>Entry refs (IDs, comma-separated)</span>'
+              '<input type="text" name="entry_refs"></label>'
+              '<button type="submit">Post to chat</button>'
+              '</form></section>')
+
+def _import_and_new_project(csrf):
+    return ('<div class="grid">'
+            '<section class="card"><h3>Import from GitHub</h3>'
+            '<p class="muted small">Creates one project per public '
+            'repository with a GitHub status entry. Re-running updates '
+            'instead of duplicating. No AI access is granted by the '
+            'import.</p>'
+            '<form method="post" action="/web/import/github">'
+            + _hidden(csrf_token=csrf)
+            + '<label class="field"><span>GitHub username</span>'
+              '<input type="text" name="github_username" maxlength="39" '
+              'value="derleiti" required></label>'
+              '<button type="submit">Import public repositories</button>'
+              '</form></section>'
+            '<section class="card"><h3>New project</h3>'
+            '<p class="muted small">Start empty and connect an AI '
+            'afterwards, or import your repositories first.</p>'
+            '<form method="post" action="/web/projects">'
+            + _hidden(csrf_token=csrf)
+            + '<label class="field"><span>Name</span>'
+              '<input type="text" name="name" maxlength="120" required></label>'
+              '<label class="field"><span>Goal</span>'
+              '<input type="text" name="goal" maxlength="2000"></label>'
+              '<button type="submit">Create project</button>'
+              '</form></section></div>')
+
+def source_section_ui(board, p, csrf, hidden=None):
+    """Sourcecode section (owner's own projects only). Read-only
+    mirror status, sync button and README. Editing arrives in a
+    later slice as branch/PR, never as direct writes here."""
+    hidden = hidden or _hidden
     pid = p["id"]
     try:
         status = board._source_status_dict(board._source_row(pid))
     except Exception:
         return ""
-    out = ["<h3>Source code</h3>"]
+    out = ['<section class="card"><h3>Source code '
+           + _badge("synced" if status["synced"] else "not synced",
+                    "done" if status["synced"] else "open")
+           + "</h3>"]
     if not status["repository"]:
         out.append(
             "<p>No GitHub repository linked to this project yet. "
-            "Use <em>Import from GitHub</em> above; afterwards the "
-            "source code can be mirrored and browsed here "
-            "(read-only).</p>")
+            "Use <em>Import from GitHub</em> in the Projects tab; "
+            "afterwards the source code can be mirrored and browsed "
+            "here (read-only).</p></section>")
         return "".join(out)
     out.append(
         f'<p>Repository: <a href="{html.escape(status["github_url"], quote=True)}">'
@@ -3554,7 +4073,7 @@ def source_section_ui(board, p, csrf, hidden):
     if status["status"] == "error":
         out.append(
             "<p>Last mirror sync failed; the previous mirror state "
-            f"is kept and readable. Error: "
+            "is kept and readable. Error: "
             f"{html.escape(status['error'])}</p>")
     if not status["synced"] and status["status"] != "error":
         out.append(
@@ -3562,14 +4081,13 @@ def source_section_ui(board, p, csrf, hidden):
             "public repository into a read-only mirror on this "
             "server; nothing is written to GitHub.</p>")
     out.append(
-        '<form method="post" action="/web/source/sync" '
-        'style="display:inline">'
+        '<form class="inline" method="post" action="/web/source/sync">'
         + hidden(csrf_token=csrf, project_id=pid)
         + f'<button type="submit">{"Re-sync" if status["synced"] else "Sync"} '
           "source mirror</button></form>")
     if status["synced"]:
         out.append(
-            f' <a href="/web/source?project_id={pid}">'
+            f'<a class="btn ghost" href="/web/source?project_id={pid}">'
             "Browse source code</a>")
         if status["readme_path"]:
             try:
@@ -3590,18 +4108,19 @@ def source_section_ui(board, p, csrf, hidden):
                     + ("too large to display here."
                        if readme["too_large"] else "binary.")
                     + "</p>")
+    out.append("</section>")
     return "".join(out)
 
-def source_browse_ui(board, user, pid, path="", wp_id=None):
+def source_browse_ui(board, user, pid, path="", wp_id=None,
+                     theme=None, csrf=""):
     """Read-only source browser page: tree or file with line
     numbers. Owner only; anonymous users never reach this."""
     result = board.web_source_browse(user, pid, path, wp_id=wp_id)
     status = result["status"]
     project = board._source_row(pid)
-    out = ["<!doctype html><meta charset=utf-8>"
-           f"<title>Source code · {html.escape(project['name'])}</title>",
-           f"<h1>Source code · {html.escape(project['name'])}</h1>",
-           f'<p><a href="/#project-{pid}">Back to project</a> · '
+    out = [f'<section class="card"><h2>Source code · '
+           f'{html.escape(project["name"])}</h2>'
+           f'<p><a href="{_tab_url("source", pid)}">Back to project</a> · '
            f"repository {html.escape(status['repository'] or '-')} · "
            f"branch <code>{html.escape(status['branch'] or '-')}</code> · "
            f"commit <code>{html.escape(status['commit_short'])}</code></p>"]
@@ -3611,10 +4130,10 @@ def source_browse_ui(board, user, pid, path="", wp_id=None):
             f'<p><a href="/web/source?project_id={pid}'
             + (f"&path={quote(parent)}" if parent else "")
             + '">Parent directory</a></p>')
-        out.append(f"<h2><code>{html.escape(path)}</code></h2>")
+        out.append(f"<h3><code>{html.escape(path)}</code></h3>")
     if result["kind"] == "tree":
         tree = result["tree"]
-        out.append("<ul>")
+        out.append('<ul class="plain">')
         for entry in tree["entries"]:
             name = entry["name"]
             label = name.rsplit("/", 1)[-1]
@@ -3622,7 +4141,7 @@ def source_browse_ui(board, user, pid, path="", wp_id=None):
             out.append(
                 f'<li><a href="/web/source?project_id={pid}'
                 f'&path={quote(name)}">{html.escape(label + suffix)}</a>'
-                f" <small>{html.escape(entry['kind'])}</small></li>")
+                f" {_badge(entry['kind'])}</li>")
         out.append("</ul>")
         if tree["truncated"]:
             out.append(
@@ -3653,221 +4172,577 @@ def source_browse_ui(board, user, pid, path="", wp_id=None):
             numbered = "\n".join(
                 f"{i + 1:>5}  {line}" for i, line in enumerate(lines))
             out.append(f"<pre>{html.escape(numbered)}</pre>")
-    return "".join(out).encode()
+    out.append("</section>")
+    return _shell(f"Source code · {project['name']}",
+                  "".join(out), user=user, csrf=csrf, theme=theme,
+                  return_to="/web/source?" + urlencode(
+                      {"project_id": pid, "path": path})).encode()
 
-def web_ui(board, user=None, csrf="", message="", wp_id=None):
-    # Slice 13: anonymous sees no projects at all; a logged-in
-    # AILinux user sees and edits/deletes only their own projects.
-    projects=board.owner_projects(user, wp_id) if user else []
-    out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
-         "<h1>AILinux ProjectSheets</h1>"]
-    if message:
-        out.append(f"<p><strong>{html.escape(message)}</strong></p>")
-    if user:
-        out.append(
-            f"<p>Signed in as {html.escape(user)}. You only see your "
-            f"own projects and can edit and delete everything in them. "
-            f'<form method="post" action="/logout" style="display:inline">'
-            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-            "<button type=\"submit\">Sign out</button></form></p>"
-            "<h2>Import from GitHub</h2>"
-            '<form method="post" action="/web/import/github">'
-            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-            '<label>GitHub username <input type="text" name="github_username" '
-            'maxlength="39" value="derleiti" required></label> '
-            '<button type="submit">Import public repositories</button></form>'
-            "<p>Creates one project per public repository with a GitHub "
-            "status entry. Re-running updates instead of duplicating. "
-            "No AI access is granted by the import.</p>"
-            "<h2>New project</h2>"
-            '<form method="post" action="/web/projects">'
-            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-            '<label>Name <input type="text" name="name" maxlength="120" required></label> '
-            '<label>Goal <input type="text" name="goal" maxlength="2000"></label> '
-            '<button type="submit">Create project</button></form>')
-    else:
-        out.append('<p>Please <a href="/login">sign in with your AILinux account</a> '
-                   "to see, edit and delete your projects. "
-                   "No projects are shown before you sign in.</p>")
-    out.append(connect_ai_ui())
-    def hidden(**kw):
-        return "".join(
-            f'<input type="hidden" name="{k}" value="{html.escape(str(v), quote=True)}">'
-            for k, v in kw.items())
+def _grants_section(board, p, csrf, paused):
+    pid = p["id"]
+    grants = board.db.execute(
+        "SELECT agent,role FROM grants WHERE project_id=? ORDER BY agent",
+        (pid,)).fetchall()
+    out = ['<section class="card"><h3>Agent grants &amp; budgets '
+           'today</h3><p class="muted small">One revocable identity '
+           'per AI. Revoking takes effect immediately.</p>'
+           '<ul class="plain">']
+    for g in grants:
+        ag = g["agent"]
+        st = board.budget_status(ag, pid)
+        parts = ", ".join(f"{cls} {v['used_today']}/{v['daily_limit']}"
+                          for cls, v in st["classes"].items())
+        client_name = board.agent_client_name(ag)
+        via = f" via {html.escape(client_name)}" if client_name else ""
+        out.append(f"<li><strong>{html.escape(ag)}</strong>{via} "
+                   f"{_badge(g['role'])}"
+                   f"{' (owner, exempt)' if st['owner_exempt'] else ''}"
+                   f'<br><span class="muted small">'
+                   f"{html.escape(parts)}</span>")
+        if g["role"] != "owner":
+            is_paused = ag in paused
+            out.append(
+                '<form class="inline" method="post" '
+                'action="/web/auto-reprompt/pause">'
+                + _hidden(csrf_token=csrf, project_id=pid, agent=ag,
+                          paused="false" if is_paused else "true")
+                + f'<button type="submit" class="ghost">'
+                  f'{"Resume" if is_paused else "Pause"} '
+                  'auto-reprompt</button></form> '
+                '<form class="inline" method="post" '
+                'action="/web/grants/delete">'
+                + _hidden(csrf_token=csrf, project_id=pid, agent=ag)
+                + '<label class="check" style="display:inline-block">'
+                  '<input type="checkbox" name="confirm" value="1" '
+                  'required> Revoke grant</label> '
+                  '<button type="submit" class="danger">'
+                  'Delete grant</button></form>')
+        out.append("</li>")
+    out.append("</ul></section>")
+    return "".join(out)
+
+def _project_settings(board, p, csrf):
+    """Edit/delete, auto-reprompt and grants for one project."""
+    pid = p["id"]
+    settings = board._auto_settings(pid)
+    paused = [r[0] for r in board.db.execute(
+        "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? "
+        "AND paused=1 ORDER BY agent", (pid,))]
+    out = ['<section class="card"><h3>Project settings</h3>'
+           '<details><summary>Edit / delete project</summary>'
+           '<form method="post" action="/web/projects/update">'
+           + _hidden(csrf_token=csrf, project_id=pid)
+           + '<label class="field"><span>Name</span>'
+             f'<input type="text" name="name" maxlength="120" required '
+             f'value="{html.escape(p["name"], quote=True)}"></label>'
+             '<label class="field"><span>Goal</span>'
+             f'<input type="text" name="goal" maxlength="2000" '
+             f'value="{html.escape(p["goal"] or "", quote=True)}"></label>'
+             '<button type="submit">Save project</button></form>'
+             '<form method="post" action="/web/projects/delete">'
+           + _hidden(csrf_token=csrf, project_id=pid)
+           + '<label class="field"><span>Type the project name exactly '
+             'to delete it</span>'
+             '<input type="text" name="confirm_name" required></label>'
+             '<button type="submit" class="danger">'
+             'Delete project permanently</button></form></details>'
+             f"<p>Auto-reprompt: {'on' if settings['enabled'] else 'off'} "
+             f"(cooldown {settings['cooldown_seconds']}s"
+             f"{', paused: ' + html.escape(', '.join(paused)) if paused else ''})</p>"
+             '<form method="post" action="/web/auto-reprompt">'
+           + _hidden(csrf_token=csrf, project_id=pid)
+           + '<label class="field"><span>Auto-Reprompt</span>'
+             '<select name="enabled">'
+             f'<option value="false"{" selected" if not settings["enabled"] else ""}>off</option>'
+             f'<option value="true"{" selected" if settings["enabled"] else ""}>on</option>'
+             '</select></label>'
+             '<label class="field"><span>Cooldown (seconds)</span>'
+             f'<input type="number" name="cooldown_seconds" min="0" '
+             f'max="86400" value="{settings["cooldown_seconds"]}"></label>'
+             '<button type="submit">Save auto-reprompt</button>'
+             '</form></section>']
+    out.append(_grants_section(board, p, csrf, paused))
+    return "".join(out)
+
+def _counts(board, project_ids):
+    """Aggregate counts for the tab badges and highlight cards."""
+    if not project_ids:
+        return {"projects": 0, "open_todo": 0, "gates": 0, "hot": 0,
+                "blocked": 0, "sheets": {}, "latest": None}
+    marks = ",".join("?" * len(project_ids))
+    open_marks = ",".join("?" * len(OPEN_STATUSES))
+    row = board.db.execute(
+        f"SELECT "
+        f"SUM(sheet='todo' AND status IN ({open_marks})), "
+        f"SUM(gate!='' AND status IN ({open_marks})), "
+        f"SUM(priority IN ('hoch','kritisch') "
+        f"    AND status IN ({open_marks})), "
+        f"SUM(status='blockiert'), MAX(updated_at) "
+        f"FROM entries WHERE project_id IN ({marks})",
+        list(OPEN_STATUSES) * 3 + list(project_ids)).fetchone()
+    sheets = {r[0]: r[1] for r in board.db.execute(
+        f"SELECT sheet,COUNT(*) FROM entries "
+        f"WHERE project_id IN ({marks}) GROUP BY sheet",
+        list(project_ids))}
+    return {"projects": len(project_ids),
+            "open_todo": row[0] or 0, "gates": row[1] or 0,
+            "hot": row[2] or 0, "blocked": row[3] or 0,
+            "sheets": sheets, "latest": row[4]}
+
+def _project_counts(board, pid):
+    open_marks = ",".join("?" * len(OPEN_STATUSES))
+    row = board.db.execute(
+        f"SELECT SUM(status IN ({open_marks})), "
+        f"SUM(gate!='' AND status IN ({open_marks})), "
+        f"SUM(priority IN ('hoch','kritisch') "
+        f"    AND status IN ({open_marks})), MAX(updated_at) "
+        f"FROM entries WHERE project_id=?",
+        list(OPEN_STATUSES) * 3 + [pid]).fetchone()
+    return {"open": row[0] or 0, "gates": row[1] or 0,
+            "hot": row[2] or 0, "latest": row[3]}
+
+def _tabs_nav(tab, counts, project_id):
+    out = ['<nav class="tabs" aria-label="ProjectSheets sections">']
+    for key, label in UI_TABS:
+        n = None
+        alert = False
+        if key == "projects":
+            n = counts["projects"]
+        elif key == "todo":
+            n, alert = counts["open_todo"], counts["gates"] > 0
+        elif key in counts["sheets"]:
+            n = counts["sheets"][key]
+        badge = (f'<span class="count{" alert" if alert and key == "todo" else ""}">'
+                 f'{n}</span>' if n is not None else "")
+        current = ' aria-current="page"' if key == tab else ""
+        out.append(f'<a href="{_tab_url(key, project_id)}"{current}>'
+                   f'{label}{badge}</a>')
+    out.append("</nav>")
+    return "".join(out)
+
+def _project_chips(projects, tab, selected_id):
+    if len(projects) < 2:
+        return ""
+    out = ['<div class="chips" role="group" aria-label="Choose project">',
+           f'<a href="{_tab_url(tab)}"'
+           f'{" aria-current=\"true\"" if not selected_id else ""}>'
+           'All projects</a>']
     for p in projects:
-        pid=p["id"]
-        out.append(f'<h2 id="project-{pid}">{html.escape(p["name"])} ({html.escape(p["slug"])})</h2><p>{html.escape(p["goal"] or "")}</p>')
+        cur = ' aria-current="true"' if p["id"] == selected_id else ""
+        out.append(f'<a href="{_tab_url(tab, p["id"])}"{cur}>'
+                   f'{html.escape(p["name"])}</a>')
+    out.append("</div>")
+    return "".join(out)
+
+def _project_card(board, p):
+    c = _project_counts(board, p["id"])
+    badges = [_badge(f'{c["open"]} open', "open")]
+    if c["gates"]:
+        badges.append(_badge(f'{c["gates"]} gate(s) waiting for you',
+                             "gate"))
+    if c["hot"]:
+        badges.append(_badge(f'{c["hot"]} high/critical', "high"))
+    goal = (html.escape(p["goal"]) if p["goal"] else
+            '<em>No goal set yet — add one in Settings.</em>')
+    return (f'<section class="card project-card" id="project-{p["id"]}">'
+            f'<h3>{html.escape(p["name"])} '
+            f'<span class="muted small">({html.escape(p["slug"])})</span></h3>'
+            f'<p class="goal">{goal}</p>'
+            f'<p>{" ".join(badges)}</p>'
+            f'<p class="muted small">Last activity '
+            f'{_fmt_ts(c["latest"])}</p>'
+            f'<p><a class="btn" href="{_tab_url("todo", p["id"])}">'
+            'Tasks</a>'
+            f'<a class="btn ghost" href="{_tab_url("status", p["id"])}">'
+            'Status</a>'
+            f'<a class="btn ghost" href="{_tab_url("overview", p["id"])}">'
+            'Overview</a>'
+            f'<a class="btn ghost" href="{_tab_url("settings", p["id"])}">'
+            'Settings</a></p></section>')
+
+def _entries_query(board, project_ids, sheet=None, extra="",
+                   params=(), limit=100):
+    marks = ",".join("?" * len(project_ids))
+    sql = (f"SELECT * FROM entries WHERE project_id IN ({marks})")
+    args = list(project_ids)
+    if sheet:
+        sql += " AND sheet=?"
+        args.append(sheet)
+    sql += extra
+    sql += (" ORDER BY CASE status WHEN 'blockiert' THEN 0 "
+            "WHEN 'offen' THEN 1 WHEN 'geclaimt' THEN 2 "
+            "WHEN 'in_arbeit' THEN 3 ELSE 4 END, "
+            "CASE priority WHEN 'kritisch' THEN 0 WHEN 'hoch' THEN 1 "
+            "WHEN 'normal' THEN 2 ELSE 3 END, "
+            "gate='' , id DESC LIMIT ?")
+    args += list(params) + [limit]
+    return board.db.execute(sql, args).fetchall()
+
+def _followup_cards(board, project_ids, csrf, names, limit=100):
+    marks = ",".join("?" * len(project_ids))
+    fus = board.db.execute(
+        f"SELECT * FROM followups WHERE project_id IN ({marks}) "
+        "ORDER BY id DESC LIMIT ?", list(project_ids) + [limit]).fetchall()
+    out = [f'<section class="card"><h3>Follow-up prompt store '
+           f'({len(fus)})</h3><p class="muted small">Draft prompts '
+           'for the AIs. Nothing is sent without approval; a prompt '
+           'can never approve a gate, merge or deploy.</p></section>']
+    if not fus:
+        out.append('<div class="empty">No follow-up prompts yet.</div>')
+    for f in fus:
+        delivery = board.db.execute(
+            "SELECT entry_id,message_id FROM auto_deliveries "
+            "WHERE followup_id=?", (f["id"],)).fetchone()
+        delivered = (f" delivered as entry #{delivery[0]}, "
+                     f"chat #{delivery[1]}" if delivery else "")
+        short, cut = _truncate(f["prompt"])
         out.append(
-            f'<details><summary>Edit / delete project</summary>'
-            '<form method="post" action="/web/projects/update">'
-            + hidden(csrf_token=csrf, project_id=pid) +
-            f'<label>Name <input type="text" name="name" maxlength="120" required value="{html.escape(p["name"], quote=True)}"></label> '
-            f'<label>Goal <input type="text" name="goal" maxlength="2000" value="{html.escape(p["goal"] or "", quote=True)}"></label> '
-            '<button type="submit">Save project</button></form>'
-            '<form method="post" action="/web/projects/delete">'
-            + hidden(csrf_token=csrf, project_id=pid) +
-            '<label>Type the project name exactly to delete it '
-            '<input type="text" name="confirm_name" required></label> '
-            '<button type="submit">Delete project permanently</button></form></details>')
-        out.append(source_section_ui(board,p,csrf,hidden))
-        settings=board._auto_settings(pid)
-        paused=[r[0] for r in board.db.execute(
-            "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? AND paused=1 ORDER BY agent",
-            (pid,))]
-        out.append(f"<p>Auto-reprompt: {'on' if settings['enabled'] else 'off'} "
-                   f"(cooldown {settings['cooldown_seconds']}s"
-                   f"{', paused: '+html.escape(', '.join(paused)) if paused else ''})</p>")
+            f'<article class="entry"><div class="meta">'
+            f'{_badge("#" + str(f["id"]))}'
+            f'{_badge(_label(f["status"]), "open" if f["status"] in ("entwurf", "freigegeben") else "done")}'
+            f'{_badge(names.get(f["project_id"], ""))}</div>'
+            f'<h3>{html.escape(f["title"] or short[:120])}</h3>'
+            f'<p class="muted small">{html.escape(f["author"])} -&gt; '
+            f'{html.escape(f["target"])} · depth {f["chain_depth"]}'
+            f'{" · reason: " + html.escape(f["reason"]) if f["reason"] else ""}'
+            f'{html.escape(delivered)}</p>'
+            f'<p class="body">{html.escape(short)}</p>')
+        if cut:
+            out.append('<details><summary>Full prompt</summary>'
+                       f'<p class="body">{html.escape(f["prompt"])}</p>'
+                       '</details>')
         out.append(
-            '<form method="post" action="/web/auto-reprompt">'
-            + hidden(csrf_token=csrf, project_id=pid) +
-            f'<label>Auto-Reprompt <select name="enabled">'
-            f'<option value="false"{" selected" if not settings["enabled"] else ""}>off</option>'
-            f'<option value="true"{" selected" if settings["enabled"] else ""}>on</option></select></label> '
-            f'<label>Cooldown (s) <input type="number" name="cooldown_seconds" min="0" max="86400" value="{settings["cooldown_seconds"]}"></label> '
-            '<button type="submit">Save auto-reprompt</button></form>')
+            f'<details><summary>Edit follow-up prompt #{f["id"]}</summary>'
+            '<form method="post" action="/web/followups/update">'
+            + _hidden(csrf_token=csrf, followup_id=f["id"])
+            + '<label class="field"><span>Title</span>'
+              f'<input type="text" name="title" maxlength="300" '
+              f'value="{html.escape(f["title"] or "", quote=True)}"></label>'
+              '<label class="field"><span>Target</span>'
+              f'<input type="text" name="target" '
+              f'value="{html.escape(f["target"], quote=True)}"></label>'
+              '<label class="field"><span>Status</span>'
+              f'<select name="status">{_options(sorted(FOLLOWUP_STATUSES), f["status"])}</select></label>'
+              '<label class="field"><span>Prompt</span>'
+              f'<textarea name="prompt" rows="4">{html.escape(f["prompt"])}</textarea></label>'
+              '<label class="field"><span>Reason</span>'
+              f'<input type="text" name="reason" maxlength="500" '
+              f'value="{html.escape(f["reason"] or "", quote=True)}"></label>'
+              '<button type="submit">Save prompt</button></form>'
+              '<form method="post" action="/web/followups/delete">'
+            + _hidden(csrf_token=csrf, followup_id=f["id"])
+            + '<label class="check"><input type="checkbox" '
+              'name="confirm" value="1" required> '
+              'Delete follow-up prompt permanently</label>'
+              '<button type="submit" class="danger">'
+              'Delete follow-up prompt</button></form>'
+              '</details></article>')
+    return "".join(out)
+
+def _chat_cards(board, project_ids, csrf, names):
+    marks = ",".join("?" * len(project_ids))
+    msgs = board.db.execute(
+        f"SELECT * FROM chat_messages WHERE project_id IN ({marks}) "
+        "ORDER BY id DESC LIMIT ?", list(project_ids)
+        + [CHAT_MAX_LIMIT]).fetchall()
+    out = [f'<section class="card"><h3>Group chat '
+           f'(last {len(msgs)} messages)</h3><p class="muted small">'
+           'Chat is communication, sheets are truth: chat never '
+           'prompts anyone by itself.</p></section>']
+    if not msgs:
+        out.append('<div class="empty">No chat messages yet.</div>')
+    for m in reversed(msgs):
+        refs = json.loads(m["entry_refs"] or "[]")
+        ref_text = (" refs:" + ",".join(f"#{r}" for r in refs)) if refs else ""
+        when = time.strftime("%Y-%m-%d %H:%M",
+                             time.localtime(m["created_at"]))
+        kind = (f' {_badge(m["kind"])}' if m["kind"] != "message" else "")
+        edited = " (edited)" if m["edited_at"] else ""
+        short, cut = _truncate(m["body"], 500)
         out.append(
-            "<h3>New entry</h3>"
-            '<form method="post" action="/web/entries">'
-            + hidden(csrf_token=csrf, project_id=pid) +
-            f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, "todo")}</select></label> '
-            '<label>Title <input type="text" name="title" maxlength="300" required></label> '
-            f'<label>Priority <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
-            '<label>Gate <input type="text" name="gate" maxlength="120"></label><br>'
-            '<label>Text<br><textarea name="body" rows="3" cols="70"></textarea></label><br>'
-            '<button type="submit">Create entry</button></form>')
-        for sheet in STANDARD_SHEETS:
-            rows=board.db.execute("SELECT * FROM entries WHERE project_id=? AND sheet=? ORDER BY id",(pid,sheet)).fetchall()
-            out.append(f"<h3>{html.escape(_label(sheet))} ({len(rows)})</h3><ul>")
-            for e in rows:
-                claim=board.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(e["id"],)).fetchone()
-                neg=board.db.execute(
-                    "SELECT * FROM negotiations WHERE entry_id=? ORDER BY id DESC LIMIT 1",(e["id"],)).fetchone()
-                bids=""
-                if neg:
-                    rows_b=board.db.execute(
-                        "SELECT agent,confidence FROM bids WHERE negotiation_id=? ORDER BY confidence DESC",
-                        (neg["id"],)).fetchall()
-                    bids=(f" negotiation:{html.escape(neg['status'])}/{html.escape(neg['decision_rule'])}"
-                          + (" bids:" + ",".join(f"{html.escape(b[0])}({b[1]:.2f})" for b in rows_b) if rows_b else ""))
-                out.append(f"<li>#{e['id']} [{html.escape(_label(e['status']))}/{html.escape(_label(e['priority']))}"
-                           f"{' gate='+html.escape(e['gate']) if e['gate'] else ''}] {html.escape(e['title'])}"
-                           f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}")
-                if e["body"]:
-                    out.append(f"<br>{html.escape(e['body'])}")
-                if e["evidence"]:
-                    out.append(f"<br>Evidence: {html.escape(e['evidence'])}")
-                out.append(
-                    f'<details><summary>Edit entry #{e["id"]}</summary>'
-                    '<form method="post" action="/web/entries/update">'
-                    + hidden(csrf_token=csrf, entry_id=e["id"], version=e["version"]) +
-                    f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, e["sheet"])}</select></label> '
-                    f'<label>Title <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
-                    f'<label>Priority <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
-                    f'<label>Status <select name="status">{_options(sorted(STATUSES), e["status"])}</select></label> '
-                    f'<label>Gate <input type="text" name="gate" maxlength="120" value="{html.escape(e["gate"] or "", quote=True)}"></label><br>'
-                    f'<label>Text<br><textarea name="body" rows="3" cols="70">{html.escape(e["body"] or "")}</textarea></label><br>'
-                    f'<label>Evidence<br><textarea name="evidence" rows="2" cols="70">{html.escape(e["evidence"] or "")}</textarea></label><br>'
-                    '<label>Reason (discarded) <input type="text" name="reason" maxlength="500"></label> '
-                    '<button type="submit">Save</button></form>'
-                    '<form method="post" action="/web/entries/delete">'
-                    + hidden(csrf_token=csrf, entry_id=e["id"]) +
-                    '<label><input type="checkbox" name="confirm" value="1" required> '
-                    'Delete entry permanently</label> '
-                    '<button type="submit">Delete entry</button></form></details>')
-                out.append("</li>")
-            out.append("</ul>")
-            if sheet=="folgeprompts":
-                fus=board.db.execute(
-                    "SELECT * FROM followups WHERE project_id=? ORDER BY id",(pid,)).fetchall()
-                out.append(f"<h4>Follow-up prompt store ({len(fus)})</h4><ul>")
-                for f in fus:
-                    delivery=board.db.execute(
-                        "SELECT entry_id,message_id FROM auto_deliveries WHERE followup_id=?",
-                        (f["id"],)).fetchone()
-                    delivered=(f" delivered as entry #{delivery[0]}, chat #{delivery[1]}"
-                               if delivery else "")
-                    out.append(f"<li>#{f['id']} [{html.escape(_label(f['status']))}] "
-                               f"{html.escape(f['author'])} -&gt; {html.escape(f['target'])} "
-                               f"depth {f['chain_depth']}: {html.escape(f['title'] or f['prompt'][:120])}"
-                               f"{' reason: '+html.escape(f['reason']) if f['reason'] else ''}"
-                               f"{html.escape(delivered)}")
-                    out.append(
-                        f'<details><summary>Edit follow-up prompt #{f["id"]}</summary>'
-                        '<form method="post" action="/web/followups/update">'
-                        + hidden(csrf_token=csrf, followup_id=f["id"]) +
-                        f'<label>Title <input type="text" name="title" maxlength="300" value="{html.escape(f["title"] or "", quote=True)}"></label> '
-                        f'<label>Target <input type="text" name="target" value="{html.escape(f["target"], quote=True)}"></label> '
-                        f'<label>Status <select name="status">{_options(sorted(FOLLOWUP_STATUSES), f["status"])}</select></label><br>'
-                        f'<label>Prompt<br><textarea name="prompt" rows="3" cols="70">{html.escape(f["prompt"])}</textarea></label><br>'
-                        f'<label>Reason <input type="text" name="reason" maxlength="500" value="{html.escape(f["reason"] or "", quote=True)}"></label> '
-                        '<button type="submit">Save</button></form>'
-                        '<form method="post" action="/web/followups/delete">'
-                        + hidden(csrf_token=csrf, followup_id=f["id"]) +
-                        '<label><input type="checkbox" name="confirm" value="1" required> '
-                        'Delete follow-up prompt permanently</label> '
-                        '<button type="submit">Delete follow-up prompt</button></form></details></li>')
-                out.append("</ul>")
-            if sheet=="chat":
-                msgs=board.db.execute(
-                    "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
-                    (pid,CHAT_MAX_LIMIT)).fetchall()
-                out.append(f"<h4>Group chat (last {len(msgs)} messages)</h4><ul>")
-                for m in reversed(msgs):
-                    refs=json.loads(m["entry_refs"] or "[]")
-                    ref_text=(" refs:" + ",".join(f"#{r}" for r in refs)) if refs else ""
-                    when=time.strftime("%Y-%m-%d %H:%M",time.localtime(m["created_at"]))
-                    kind=f" [{html.escape(m['kind'])}]" if m["kind"]!="message" else ""
-                    edited=" (edited)" if m["edited_at"] else ""
-                    out.append(f"<li>#{m['id']} [{when}]{kind} {html.escape(m['author'])}: "
-                               f"{html.escape(m['body'])}{html.escape(ref_text)}{edited}")
-                    out.append(
-                        f'<details><summary>Edit message #{m["id"]}</summary>'
-                        '<form method="post" action="/web/chat/update">'
-                        + hidden(csrf_token=csrf, message_id=m["id"]) +
-                        f'<label>Text<br><textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}">{html.escape(m["body"])}</textarea></label><br>'
-                        '<button type="submit">Save</button></form>'
-                        '<form method="post" action="/web/chat/delete">'
-                        + hidden(csrf_token=csrf, message_id=m["id"]) +
-                        '<label><input type="checkbox" name="confirm" value="1" required> '
-                        'Delete message permanently</label> '
-                        '<button type="submit">Delete message</button></form></details></li>')
-                out.append("</ul>")
-                out.append(
-                    '<form method="post" action="/web/chat">'
-                    + hidden(csrf_token=csrf, project_id=pid) +
-                    '<label>Chat message<br>'
-                    f'<textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label><br>'
-                    '<label>Entry refs (IDs, comma-separated) <input type="text" name="entry_refs"></label> '
-                    '<button type="submit">Post to chat</button></form>')
-        grants=board.db.execute(
-            "SELECT agent,role FROM grants WHERE project_id=? ORDER BY agent",
-            (pid,)).fetchall()
-        out.append("<h3>Agent grants &amp; budgets today</h3><ul>")
-        for g in grants:
-            ag=g["agent"]
-            st=board.budget_status(ag,pid)
-            parts=", ".join(f"{cls} {v['used_today']}/{v['daily_limit']}"
-                            for cls,v in st["classes"].items())
-            client_name = board.agent_client_name(ag)
-            via = f" via {html.escape(client_name)}" if client_name else ""
-            out.append(f"<li>{html.escape(ag)}{via} [{html.escape(g['role'])}]"
-                       f"{' (owner, exempt)' if st['owner_exempt'] else ''}: "
-                       f"{html.escape(parts)}")
-            if g["role"]!="owner":
-                is_paused=ag in paused
-                out.append(
-                    '<form method="post" action="/web/auto-reprompt/pause" style="display:inline">'
-                    + hidden(csrf_token=csrf, project_id=pid, agent=ag,
-                             paused="false" if is_paused else "true") +
-                    f'<button type="submit">{"Resume" if is_paused else "Pause"} auto-reprompt</button></form> '
-                    '<form method="post" action="/web/grants/delete" style="display:inline">'
-                    + hidden(csrf_token=csrf, project_id=pid, agent=ag) +
-                    '<label><input type="checkbox" name="confirm" value="1" required> '
-                    'Revoke grant</label> '
-                    '<button type="submit">Delete grant</button></form>')
-            out.append("</li>")
-        out.append("</ul>")
-    return "".join(out).encode()
+            f'<article class="entry"><div class="meta">'
+            f'{_badge("#" + str(m["id"]))}'
+            f'{_badge(names.get(m["project_id"], ""))}{kind}</div>'
+            f'<p class="muted small">[{when}] '
+            f'<strong>{html.escape(m["author"])}</strong>'
+            f'{html.escape(ref_text)}{edited}</p>'
+            f'<p class="body">{html.escape(short)}</p>')
+        if cut:
+            out.append('<details><summary>Full message</summary>'
+                       f'<p class="body">{html.escape(m["body"])}</p>'
+                       '</details>')
+        out.append(
+            f'<details><summary>Edit message #{m["id"]}</summary>'
+            '<form method="post" action="/web/chat/update">'
+            + _hidden(csrf_token=csrf, message_id=m["id"])
+            + '<label class="field"><span>Text</span>'
+              f'<textarea name="body" rows="3" '
+              f'maxlength="{CHAT_MAX_LENGTH}">'
+              f'{html.escape(m["body"])}</textarea></label>'
+              '<button type="submit">Save message</button></form>'
+              '<form method="post" action="/web/chat/delete">'
+            + _hidden(csrf_token=csrf, message_id=m["id"])
+            + '<label class="check"><input type="checkbox" '
+              'name="confirm" value="1" required> '
+              'Delete message permanently</label>'
+              '<button type="submit" class="danger">'
+              'Delete message</button></form></details></article>')
+    return "".join(out)
+
+def web_ui(board, user=None, csrf="", message="", wp_id=None,
+           tab="overview", project_id=None, q="", theme=None):
+    # Slice 13 rule stays: anonymous sees no projects at all; a
+    # logged-in AILinux user sees and edits/deletes only their own.
+    # Slice 23 only reorganizes the rendering into tabs and cards.
+    projects = board.owner_projects(user, wp_id) if user else []
+    if tab not in UI_TAB_KEYS:
+        tab = "overview"
+    by_id = {p["id"]: p for p in projects}
+    selected = by_id.get(project_id) if project_id else None
+    focus = selected or (projects[0] if projects else None)
+    names = {p["id"]: p["name"] for p in projects}
+    counts = _counts(board, [p["id"] for p in projects])
+    out = []
+    if message:
+        out.append(f'<p class="notice" role="status">'
+                   f'{html.escape(message)}</p>')
+    if not user:
+        out.append(
+            '<section class="card"><h2>Your projects, tasks and '
+            'AI teamwork</h2><p>Please '
+            '<a href="/login">sign in with your AILinux account</a> '
+            'to see, edit and delete your projects. '
+            'No projects are shown before you sign in.</p>'
+            '<p><a class="btn" href="/login">Sign in</a></p></section>')
+        out.append(connect_ai_ui())
+        return _shell("ProjectSheets", "".join(out),
+                      theme=theme).encode()
+
+    out.append(_tabs_nav(tab, counts,
+                         selected["id"] if selected else None))
+    scope_ids = [selected["id"]] if selected else [p["id"]
+                                                   for p in projects]
+
+    if tab == "overview":
+        stats = [
+            (counts["projects"], "Projects", "projects", False),
+            (counts["open_todo"], "Open tasks", "todo", False),
+            (counts["gates"], "Gates waiting for you", "todo",
+             counts["gates"] > 0),
+            (counts["hot"], "High / critical open", "todo",
+             counts["hot"] > 0),
+            (counts["blocked"], "Blocked", "todo",
+             counts["blocked"] > 0),
+        ]
+        out.append('<div class="stats">')
+        for num, label, target, hot in stats:
+            out.append(f'<a class="stat{" hot" if hot else ""}" '
+                       f'href="{_tab_url(target)}">'
+                       f'<span class="num">{num}</span><br>'
+                       f'<span class="lbl">{label}</span></a>')
+        out.append(f'<div class="stat"><span class="num" '
+                   f'style="font-size:17px">{_fmt_ts(counts["latest"])}</span>'
+                   '<br><span class="lbl">Last activity</span></div>')
+        out.append("</div>")
+        if projects:
+            open_marks = ",".join("?" * len(OPEN_STATUSES))
+            gates = _entries_query(
+                board, scope_ids,
+                extra=f" AND gate!='' AND status IN ({open_marks})",
+                params=OPEN_STATUSES, limit=8)
+            out.append('<section class="card"><h2>Needs your '
+                       'decision</h2><p class="muted small">Open '
+                       'gates only you can close — merges, deploys '
+                       'and decisions wait here.</p></section>')
+            shown_ids = {e["id"] for e in gates}
+            if gates:
+                out.extend(_entry_card(board, e, csrf,
+                                       names.get(e["project_id"], ""))
+                           for e in gates)
+            else:
+                out.append('<div class="empty">No open gates. '
+                           'Nothing is waiting for your decision.'
+                           '</div>')
+            hot = _entries_query(
+                board, scope_ids,
+                extra=(f" AND gate='' AND priority IN "
+                       f"('hoch','kritisch') AND status IN "
+                       f"({open_marks})"),
+                params=OPEN_STATUSES, limit=8)
+            shown_ids.update(e["id"] for e in hot)
+            if hot:
+                out.append('<section class="card"><h2>High '
+                           'priority</h2></section>')
+                out.extend(_entry_card(board, e, csrf,
+                                       names.get(e["project_id"], ""))
+                           for e in hot)
+            marks = ",".join("?" * len(scope_ids))
+            latest = [e for e in board.db.execute(
+                f"SELECT * FROM entries WHERE project_id IN ({marks}) "
+                "ORDER BY COALESCE(updated_at, created_at) DESC, "
+                "id DESC LIMIT 25", list(scope_ids)).fetchall()
+                if e["id"] not in shown_ids][:5]
+            if latest:
+                out.append('<section class="card"><h2>Latest '
+                           'activity</h2><p class="muted small">'
+                           'Newest entries across all sheets, '
+                           'including the latest status.</p></section>')
+                out.extend(_entry_card(board, e, csrf,
+                                       names.get(e["project_id"], ""))
+                           for e in latest)
+            out.append('<h2>Your projects</h2><div class="grid">')
+            out.extend(_project_card(board, p) for p in projects)
+            out.append("</div>")
+            # Focus project: source, quick actions, settings and the
+            # latest chat stay one click away without a text wall.
+            out.append(f'<h2>Focus: {html.escape(focus["name"])}</h2>')
+            out.append(_project_chips(projects, "overview",
+                                      focus["id"]))
+            out.append(source_section_ui(board, focus, csrf))
+            out.append('<details class="card"><summary>'
+                       'Quick actions: new entry, chat, import, '
+                       'new project</summary>')
+            out.append(_new_entry_form(projects, csrf, focus["id"]))
+            out.append(_chat_form(projects, csrf, focus["id"]))
+            out.append(_import_and_new_project(csrf))
+            out.append("</details>")
+            out.append(_project_settings(board, focus, csrf))
+            out.append(_followup_cards(board, [focus["id"]], csrf,
+                                       names, limit=3))
+            out.append(_chat_cards(board, [focus["id"]], csrf, names))
+        else:
+            out.append('<div class="empty">You do not have any '
+                       'projects yet. Import your GitHub '
+                       'repositories or create your first project '
+                       'below.</div>')
+            out.append(_import_and_new_project(csrf))
+            out.append(connect_ai_ui())
+
+    elif tab == "projects":
+        out.append('<section class="card"><h2>Projects</h2>'
+                   '<form method="get" action="/">'
+                   '<input type="hidden" name="tab" value="projects">'
+                   '<label class="field"><span>Search projects</span>'
+                   f'<input type="search" name="q" '
+                   f'value="{html.escape(q, quote=True)}" '
+                   'placeholder="Name, slug or goal"></label>'
+                   '<button type="submit">Search</button>'
+                   + ('<a class="btn ghost" href="/?tab=projects">'
+                      'Clear</a>' if q else "")
+                   + '</form></section>')
+        needle = q.strip().lower()
+        shown = [p for p in projects if not needle or needle in
+                 (p["name"] + " " + p["slug"] + " "
+                  + (p["goal"] or "")).lower()]
+        if shown:
+            out.append('<div class="grid">')
+            out.extend(_project_card(board, p) for p in shown)
+            out.append("</div>")
+        else:
+            out.append('<div class="empty">No project matches '
+                       f'“{html.escape(q)}”.</div>')
+        out.append(_import_and_new_project(csrf))
+
+    elif tab in STANDARD_SHEETS and tab != "chat":
+        label = _label(tab)
+        out.append(f'<section class="card"><h2>{label}</h2>'
+                   f'<p class="muted small">'
+                   f'{"Open and important entries first. " if tab == "todo" else ""}'
+                   'Long texts are shortened; open “Full text” '
+                   'or “Edit” on a card for everything.</p></section>')
+        out.append(_project_chips(projects, tab,
+                                  selected["id"] if selected else None))
+        if projects:
+            rows = _entries_query(board, scope_ids, sheet=tab,
+                                  limit=100)
+            total = counts["sheets"].get(tab, 0) if not selected else len(rows)
+            if rows:
+                out.extend(_entry_card(
+                    board, e, csrf,
+                    "" if selected else names.get(e["project_id"], ""))
+                    for e in rows)
+                if total > len(rows):
+                    out.append(f'<div class="empty">Showing '
+                               f'{len(rows)} of {total} entries — '
+                               'pick a project above to narrow '
+                               'the list.</div>')
+            else:
+                out.append(f'<div class="empty">No {label.lower()} '
+                           'entries yet.</div>')
+            if tab == "folgeprompts":
+                out.append(_followup_cards(board, scope_ids, csrf,
+                                           names))
+            out.append(_new_entry_form(
+                projects, csrf,
+                focus["id"] if focus else None, sheet=tab))
+        else:
+            out.append('<div class="empty">No projects yet.</div>')
+
+    elif tab == "chat":
+        out.append(_project_chips(projects, tab,
+                                  selected["id"] if selected else None))
+        if projects:
+            out.append(_chat_cards(board, scope_ids, csrf, names))
+            out.append(_chat_form(projects, csrf,
+                                  focus["id"] if focus else None))
+        else:
+            out.append('<div class="empty">No projects yet.</div>')
+
+    elif tab == "source":
+        out.append(_project_chips(projects, tab,
+                                  focus["id"] if focus else None))
+        if focus:
+            out.append(f'<section class="card"><h2>Source code · '
+                       f'{html.escape(focus["name"])}</h2>'
+                       '<p class="muted small">Read-only mirror of '
+                       'the public repository. Syncing never writes '
+                       'to GitHub.</p></section>')
+            out.append(source_section_ui(board, focus, csrf))
+        else:
+            out.append('<div class="empty">No projects yet.</div>')
+
+    elif tab == "connect":
+        out.append(connect_ai_ui())
+        if focus:
+            out.append(f'<h2>Grants for '
+                       f'{html.escape(focus["name"])}</h2>')
+            out.append(_project_chips(projects, tab, focus["id"]))
+            paused = [r[0] for r in board.db.execute(
+                "SELECT agent FROM auto_reprompt_pauses "
+                "WHERE project_id=? AND paused=1 ORDER BY agent",
+                (focus["id"],))]
+            out.append(_grants_section(board, focus, csrf, paused))
+
+    elif tab == "settings":
+        out.append(_project_chips(projects, tab,
+                                  focus["id"] if focus else None))
+        if focus:
+            out.append(f'<section class="card"><h2>Settings · '
+                       f'{html.escape(focus["name"])}</h2>'
+                       f'<p class="muted">'
+                       f'{html.escape(focus["goal"] or "No goal set yet.")}'
+                       '</p></section>')
+            out.append(_project_settings(board, focus, csrf))
+            out.append(source_section_ui(board, focus, csrf))
+        out.append(_import_and_new_project(csrf))
+        out.append('<section class="card"><h2>Theme</h2>'
+                   '<p class="muted small">Light, dark or system, '
+                   'plus curated color palettes. Random colors '
+                   'only picks another curated, readable palette. '
+                   'Your choice is stored in a cookie on this '
+                   'device.</p>'
+                   + _theme_form(theme or (*DEFAULT_THEME, ""),
+                                 "/?tab=settings", in_header=False)
+                   + '</section>')
+
+    params = {"tab": tab}
+    if selected:
+        params["project"] = selected["id"]
+    if q:
+        params["q"] = q
+    return _shell("ProjectSheets", "".join(out),
+                  user=user, csrf=csrf, theme=theme,
+                  return_to="/?" + urlencode(params)).encode()
 
 def _append_query(url, params):
     sep="&" if "?" in url else "?"
@@ -3927,15 +4802,47 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Cache-Control","no-store")
+    def _theme(self):
+        """(mode, palette, csrf) from cookies; mints the CSRF
+        double-submit cookie on first visit. Theme cookie holds
+        only mode:palette, no tracking, no secrets."""
+        if getattr(self, "_theme_ctx", None):
+            return self._theme_ctx
+        mode, palette = parse_theme(self._cookie_value(THEME_COOKIE))
+        csrf_cookie = self._cookie_value(THEME_CSRF_COOKIE)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", csrf_cookie or ""):
+            csrf_cookie = secrets.token_urlsafe(32)
+            secure = "; Secure" if BASE_URL.startswith("https://") else ""
+            self._theme_set_cookie = (
+                f"{THEME_CSRF_COOKIE}={csrf_cookie}; Path=/; HttpOnly; "
+                f"SameSite=Lax; Max-Age={THEME_MAX_AGE}{secure}")
+        self._theme_csrf_cookie = csrf_cookie
+        self._theme_ctx = (mode, palette,
+                           theme_csrf_token(BOARD, csrf_cookie))
+        return self._theme_ctx
+    def _send_theme_cookie(self):
+        pending = getattr(self, "_theme_set_cookie", None)
+        if pending:
+            self.send_header("Set-Cookie", pending)
+            self._theme_set_cookie = None
+    def _theme_cookie(self, mode, palette):
+        secure = "; Secure" if BASE_URL.startswith("https://") else ""
+        return (f"{THEME_COOKIE}={theme_cookie_value(mode, palette)}; "
+                f"Path=/; SameSite=Lax; Max-Age={THEME_MAX_AGE}{secure}")
     def _html(self,code,data):
+        self._theme()
         self.send_response(code)
         self.send_header("Content-Type","text/html; charset=utf-8")
+        self._send_theme_cookie()
         self._web_headers(); self.end_headers(); self.wfile.write(data)
     def _web_redirect(self,url,cookie=None):
+        # No theme-cookie minting here: a redirect that sets the
+        # session cookie must not gain a second Set-Cookie header.
         self.send_response(303)
         self.send_header("Location",url)
         if cookie:
             self.send_header("Set-Cookie",cookie)
+        self._send_theme_cookie()
         self._web_headers(); self.end_headers()
     def _session_cookie(self,token,max_age=WEB_SESSION_TTL):
         secure="; Secure" if BASE_URL.startswith("https://") else ""
@@ -3967,16 +4874,23 @@ class H(BaseHTTPRequestHandler):
             token=self._session_token()
             info=BOARD.web_session_info(token)
             user=info["user"] if info else None
+            try:
+                project_id=int(q.get("project") or 0) or None
+            except ValueError:
+                project_id=None
             data=web_ui(BOARD,user=user,
                         csrf=BOARD.web_csrf_token(token) if user else "",
                         message=q.get("msg","")[:200],
-                        wp_id=info.get("wp_user_id") if info else None)
+                        wp_id=info.get("wp_user_id") if info else None,
+                        tab=q.get("tab","overview")[:40],
+                        project_id=project_id,
+                        q=q.get("q","")[:120], theme=self._theme())
             self._html(200,data)
         elif path=="/login":
             if BOARD.web_session_user(self._session_token()):
                 self._web_redirect("/")
             else:
-                self._html(200,login_ui(BOARD))
+                self._html(200,login_ui(BOARD, theme=self._theme()))
         elif path=="/health":
             self._j(200,{"ok":True,"version":BOARD.version})
         elif path in ("/.well-known/oauth-protected-resource",
@@ -3993,7 +4907,8 @@ class H(BaseHTTPRequestHandler):
             ctoken=self._cookie_value("ps_consent")
             cinfo=BOARD.consent_session_info(q.get("request_id",""),ctoken)
             data=consent_ui(BOARD,q.get("request_id",""),
-                            consent_info=cinfo,consent_token=ctoken)
+                            consent_info=cinfo,consent_token=ctoken,
+                            theme=self._theme())
             try:
                 origin=redirect_origin(BOARD.oauth_consent_details(
                     q.get("request_id",""))["redirect_uri"])
@@ -4001,6 +4916,7 @@ class H(BaseHTTPRequestHandler):
                 origin=""
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
+            self._send_theme_cookie()
             self._oauth_headers(origin); self.end_headers()
             self.wfile.write(data)
         elif path=="/oauth/authorize":
@@ -4065,17 +4981,20 @@ class H(BaseHTTPRequestHandler):
                 try:
                     data=source_browse_ui(
                         BOARD,info["user"],int(q.get("project_id") or 0),
-                        q.get("path",""),wp_id=info.get("wp_user_id"))
+                        q.get("path",""),wp_id=info.get("wp_user_id"),
+                        theme=self._theme(),
+                        csrf=BOARD.web_csrf_token(
+                            self._session_token()))
                     self._html(200,data)
                 except PermissionError as e:
-                    self._html(403,("<!doctype html><meta charset=utf-8>"
-                        "<h1>Forbidden</h1><p>"+html.escape(str(e))+
-                        '</p><p><a href="/">Back</a></p>').encode())
+                    self._html(403,_error_page(
+                        "ProjectSheets", "Forbidden", str(e),
+                        label="Back", theme=self._theme()))
                 except (ValueError,KeyError) as e:
-                    self._html(400,("<!doctype html><meta charset=utf-8>"
-                        "<h1>Source code</h1><p>"+
-                        html.escape(str(e).strip("'"))+
-                        '</p><p><a href="/">Back</a></p>').encode())
+                    self._html(400,_error_page(
+                        "ProjectSheets", "Source code",
+                        str(e).strip("'"), label="Back",
+                        theme=self._theme()))
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         length=int(self.headers.get("Content-Length",0) or 0)
@@ -4263,6 +5182,19 @@ class H(BaseHTTPRequestHandler):
                 BOARD.web_logout(self._session_token())
                 return self._web_redirect(
                     "/",cookie=self._session_cookie("",max_age=0))
+            if path=="/theme":
+                _mode,_palette,expected=self._theme()
+                if not secrets.compare_digest(
+                        expected, str(body.get("csrf_token",""))):
+                    raise PermissionError(
+                        "theme CSRF token missing or invalid")
+                mode,palette=parse_theme(
+                    f"{body.get('mode','')}:{body.get('palette','')}")
+                if body.get("action")=="random":
+                    palette=random_palette(_palette)
+                return self._web_redirect(
+                    validate_return_to(body.get("return_to","/")),
+                    cookie=self._theme_cookie(mode,palette))
             if path.startswith("/web/"):
                 user,wp_id=self._require_web_session(body)
                 confirm=str(body.get("confirm","")).lower() in ("1","true","yes","on")
@@ -4431,7 +5363,7 @@ class H(BaseHTTPRequestHandler):
         the human on raw {"error": ...} JSON (live bug 2026-12-18).
         """
         browser = path.startswith(("/oauth/consent/","/login/","/web/",
-                                   "/logout"))
+                                   "/logout","/theme"))
         if not browser:
             return self._j(code,{"error":message})
         rid = ""
@@ -4453,12 +5385,9 @@ class H(BaseHTTPRequestHandler):
             "web login required":
                 "Your sign-in has expired. Please sign in again.",
         }.get(message, message)
-        data = ("<!doctype html><meta charset=utf-8>"
-                "<title>ProjectSheets</title>"
-                "<h1>That did not work</h1>"
-                f"<p>{html.escape(friendly)}</p>"
-                f'<p><a href="{html.escape(back)}">'
-                f"{html.escape(label)}</a></p>").encode()
+        data = _error_page("ProjectSheets", "That did not work",
+                           friendly, back=back, label=label,
+                           theme=self._theme(), return_to=back)
         return self._html(code, data)
     def _redirect(self,url):
         self.send_response(302)

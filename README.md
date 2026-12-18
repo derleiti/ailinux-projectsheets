@@ -161,7 +161,16 @@ Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason; agents have no
 delete tool, the human owner edits/deletes everything in the web UI
 (own projects only, audit-logged).
-Tests: `cd tests && python3 -m unittest discover -v` (101 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (106 tests).
+
+Slice 15 (consent resubmit cookieless): the decide-session success
+response clears the consent cookie, so a resubmit arriving after it
+(double tap, back-navigation, custom-tab restore) is cookieless. The
+selection form therefore carries a signed, request-bound repeat proof
+(HMAC over request_id + session hash, never the raw session token);
+with the session CSRF it re-issues a fresh code for the same approved
+request inside the session window. No proof / wrong proof / expired
+session stays 401 (HTML for browsers).
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

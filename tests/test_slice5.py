@@ -169,7 +169,7 @@ class Slice5AutoReprompt(unittest.TestCase):
         for name in ("board_auto_reprompt_status","board_auto_reprompt_set",
                      "board_auto_reprompt_pause_agent","board_auto_reprompt_run"):
             self.assertIn(name,TOOLS)
-        self.assertEqual(36,len(TOOLS))
+        self.assertEqual(39,len(TOOLS))
         self.enable()
         fid=self.approved(prompt="<script>alert(1)</script> weiter")
         page=web_ui(self.b,user='markus').decode()

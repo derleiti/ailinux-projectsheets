@@ -257,3 +257,27 @@ connect via the card with Markus' consent (project selection in
 consent), then `tools/list` and a real `tools/call` through the
 connected client. Health 200 alone is not proof. Web UI write/login
 and team chat across projects remain open. See OAUTH_LIVE.md.
+
+## Source code (Slice 20, read-only mirror)
+
+Git stays the truth for code; the board DB never stores file
+contents. For projects imported from GitHub, the owner can sync a
+bare mirror per project from the project page ("Sync source
+mirror"). Mirrors live under the data directory (`mirrors/<id>.git`
+next to the DB, override with `PROJECTSHEETS_MIRROR_DIR`), are
+cloned/fetched token-free from the fixed
+`https://github.com/<owner>/<repo>.git` URL built from validated
+import metadata (no free-form URL, no token field, https-only
+protocol allowlist, hooks/submodules/LFS off, timeouts and a size
+cap), and a failed sync keeps the previous mirror readable. The DB
+stores only sync status: branch, commit, times, README path.
+
+The project page shows mirror status and README; "Browse source
+code" opens a read-only tree/file browser (line numbers, binary and
+oversized files reported honestly, symlinks shown, never followed).
+Agents with a project grant get the same read surface as MCP tools
+`source_status`, `source_tree`, `source_file` (all
+`readOnlyHint: true`, 39 tools total). Paths are validated and only
+ever handed to `git ls-tree`/`cat-file` at the synced commit inside
+the mirror. Editing arrives in a later slice as branch/PR with
+tests and owner gates; nothing here writes to GitHub or production.

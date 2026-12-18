@@ -25,7 +25,7 @@ A followup or auto-reprompt can never approve a gate, merge, release,
 deploy, deletion or cost. OAuth approval is a human action; agents never
 see passwords. Probe tokens are opaque, not production credentials.
 """
-import base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, threading, time
+import base64, hashlib, hmac, html, json, os, re, secrets, shutil, sqlite3, subprocess, tempfile, threading, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode, quote
@@ -170,8 +170,70 @@ class BudgetExceeded(PermissionError):
         super().__init__(message); self.retry_after = retry_after
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+)", re.I)
 
+# Slice 20 sourcecode mirror: Git stays the truth for code; the board
+# DB only stores sync status (branch/commit/time), never file contents.
+# Mirrors are bare clones under the data directory, one per project,
+# synced only on the owner's click. Clone URLs are constructed here
+# from validated owner/repo parts of the stored GitHub URL -- there is
+# no free-form URL and no token field anywhere in this path.
+SOURCE_SYNC_TIMEOUT = 180
+SOURCE_GIT_TIMEOUT = 30
+SOURCE_MAX_FILE_BYTES = 256 * 1024
+SOURCE_MAX_README_BYTES = 64 * 1024
+SOURCE_MAX_TREE_ENTRIES = 1000
+SOURCE_MAX_MIRROR_BYTES = 1024 * 1024 * 1024
+SOURCE_README_NAMES = ("readme.md", "readme", "readme.txt", "readme.rst")
+_GITHUB_OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+_GITHUB_REPO_RE = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
+
+class SourceSyncError(ValueError):
+    """Mirror sync/read failed honestly; old mirror state is kept."""
+
+def parse_github_repo(url):
+    """(owner, repo) from a stored github_url, or None.
+
+    Strict: exact https://github.com/<owner>/<repo> shape only, no
+    credentials, port, query, fragment, extra path segments or dot
+    segments. A manipulated DB value therefore cannot redirect the
+    clone anywhere else."""
+    m = re.fullmatch(
+        r"https://github\.com/(" + _GITHUB_OWNER_RE + r")/(" +
+        _GITHUB_REPO_RE + r")", str(url or "").strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not repo or repo in (".", ".."):
+        return None
+    return owner, repo
+
+def source_clone_url(owner, repo):
+    return f"https://github.com/{owner}/{repo}.git"
+
+def validate_source_path(path):
+    """Repo-relative path or raise ValueError. Rejects absolute paths,
+    traversal, empty/dot segments, .git access and control chars.
+    The path is only ever handed to git ls-tree/cat-file inside the
+    bare mirror, never to the filesystem."""
+    path = str(path or "")
+    if path == "":
+        return ""
+    if len(path) > 512 or "\x00" in path or "\\" in path:
+        raise ValueError("invalid source path")
+    if path.startswith("/") or path.endswith("/"):
+        raise ValueError("invalid source path")
+    parts = path.split("/")
+    for part in parts:
+        if part in ("", ".", "..") or any(ord(c) < 32 for c in part):
+            raise ValueError("invalid source path")
+    if parts[0] == ".git":
+        raise ValueError("invalid source path")
+    return path
+
 class Board:
     def __init__(self, db_path=":memory:", wordpress_proof_verifier=None,
+                 mirror_dir=None,
                  wordpress_proof_secret=None, wordpress_site_url=None, login_portal_url=None):
         # Live gate: signed WordPress assertion (secret configured) or an
         # injected verifier callable for tests. Default neither = denied.
@@ -183,6 +245,17 @@ class Board:
         if _portal.scheme!="https" and _portal.hostname not in ("localhost","127.0.0.1","::1"):
             raise ValueError("login portal URL must be https")
         self.github_fetcher=None  # injectable for tests; None = live API
+        # Slice 20: bare source mirrors under the data directory
+        # (next to the DB), overridable for tests/deployments.
+        self.mirror_dir = mirror_dir or os.environ.get(
+            "PROJECTSHEETS_MIRROR_DIR") or (
+            os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                         "mirrors")
+            if db_path != ":memory:" else os.path.join(
+                tempfile.gettempdir(), "projectsheets-mirrors"))
+        self.source_remote_override = None  # tests only, see sync
+        self.git_runner = None  # tests only
+        self._source_lock = threading.Lock()
         self._scheduler_thread=None; self._scheduler_stop=threading.Event()
         self._scheduler_interval=None; self._scheduler_last_error=""
         self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -290,7 +363,21 @@ class Board:
                               ("oauth_clients","client_secret_hash",
                                "TEXT DEFAULT ''"),
                               ("oauth_clients","token_auth_method",
-                               "TEXT DEFAULT 'none'")):
+                               "TEXT DEFAULT 'none'"),
+                              ("projects","source_synced_at","REAL"),
+                              ("projects","source_commit",
+                               "TEXT DEFAULT ''"),
+                              ("projects","source_branch",
+                               "TEXT DEFAULT ''"),
+                              ("projects","source_status",
+                               "TEXT DEFAULT ''"),
+                              ("projects","source_error",
+                               "TEXT DEFAULT ''"),
+                              ("projects","source_commit_at","REAL"),
+                              ("projects","source_commit_subject",
+                               "TEXT DEFAULT ''"),
+                              ("projects","source_readme_path",
+                               "TEXT DEFAULT ''")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -2550,6 +2637,360 @@ class Board:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM audit WHERE project_id=? ORDER BY id DESC LIMIT ?",(pid,limit))]
 
+    # --- Slice 20: sourcecode mirror (read-only) ---
+    # Git is the truth for code. A bare mirror per project lives under
+    # the data directory; the DB stores only sync status. Sync is an
+    # owner click, never automatic. Reads go through git ls-tree /
+    # cat-file on the synced commit inside the mirror, so no user
+    # input ever becomes a filesystem path and symlinks are shown as
+    # symlinks, never followed. Editing (branch/PR), tests and deploy
+    # gates are later slices; nothing here writes to GitHub or prod.
+    def _mirror_path(self, pid):
+        return os.path.join(self.mirror_dir, f"{int(pid)}.git")
+    def _git_env(self):
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": self.mirror_dir,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_ASKPASS": "/bin/false",
+                "GIT_LITERAL_PATHSPECS": "1",
+                "GIT_LFS_SKIP_SMUDGE": "1",
+                "LC_ALL": "C"}
+    def _run_git(self, args, label, timeout=SOURCE_GIT_TIMEOUT):
+        """git via subprocess, fixed argv, no shell. Returns stdout
+        bytes; failures raise SourceSyncError with a short tail."""
+        if self.git_runner is not None:  # tests only
+            return self.git_runner(args, label, timeout)
+        try:
+            proc = subprocess.run(args, capture_output=True,
+                                  timeout=timeout, env=self._git_env())
+        except subprocess.TimeoutExpired:
+            raise SourceSyncError(
+                f"git {label} timed out after {timeout}s; "
+                "previous mirror state kept")
+        except OSError as e:
+            raise SourceSyncError(f"git {label} could not start: {e}")
+        if proc.returncode != 0:
+            tail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
+            raise SourceSyncError(
+                f"git {label} failed: {tail or proc.returncode}")
+        return proc.stdout
+    def _git_base(self, proto):
+        return ["git", "-c", "core.hooksPath=/dev/null",
+                "-c", "protocol.allow=never",
+                "-c", f"protocol.{proto}.allow=always",
+                "-c", "fetch.recurseSubmodules=false",
+                "-c", "core.fsmonitor=false"]
+    @staticmethod
+    def _dir_size(path):
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        return total
+    def _source_row(self, pid):
+        row = self.db.execute(
+            "SELECT id,slug,name,github_url,github_repo_id,"
+            "source_synced_at,source_commit,source_branch,source_status,"
+            "source_error,source_commit_at,source_commit_subject,"
+            "source_readme_path "
+            "FROM projects WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise KeyError(f"project {pid} not found")
+        return row
+    def _source_status_dict(self, row):
+        parsed = parse_github_repo(row["github_url"])
+        # Readable whenever a commit was synced once, even if the
+        # latest re-sync failed: the old mirror stays usable.
+        synced = bool(row["source_commit"])
+        out = {"project_id": row["id"], "slug": row["slug"],
+               "github_url": row["github_url"] or "",
+               "repository": (f"{parsed[0]}/{parsed[1]}"
+                              if parsed else None),
+               "synced": synced,
+               "status": row["source_status"] or "never",
+               "branch": row["source_branch"] or "",
+               "commit": row["source_commit"] or "",
+               "commit_short": (row["source_commit"] or "")[:12],
+               "commit_at": row["source_commit_at"],
+               "commit_subject": row["source_commit_subject"] or "",
+               "synced_at": row["source_synced_at"],
+               "error": row["source_error"] or "",
+               "readme_path": row["source_readme_path"] or None}
+        return out
+    def source_status(self, agent, pid):
+        self._require(agent, pid)
+        return self._source_status_dict(self._source_row(pid))
+    def web_source_status(self, user, pid, wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        return self._source_status_dict(self._source_row(pid))
+    def web_source_sync(self, user, pid, wp_id=None):
+        """Owner-only mirror sync. First sync clones atomically into a
+        temp dir and renames; later syncs fetch into the mirror. Any
+        failure keeps the previous mirror/commit and is recorded."""
+        self._require_owner(user, pid, wp_id)
+        row = self._source_row(pid)
+        parsed = parse_github_repo(row["github_url"])
+        if not parsed:
+            raise SourceSyncError(
+                "project has no imported GitHub repository; "
+                "run the GitHub import first")
+        owner, repo = parsed
+        url = source_clone_url(owner, repo)
+        proto = "https"
+        if self.source_remote_override is not None:
+            # Test seam only (local fixture repos). There is no API,
+            # form field or DB value that can set this in production;
+            # the clone URL above is otherwise always the fixed
+            # https://github.com/<owner>/<repo>.git shape.
+            url = self.source_remote_override(owner, repo)
+            proto = "file"
+        if not self._source_lock.acquire(blocking=False):
+            raise SourceSyncError("a source sync is already running")
+        try:
+            os.makedirs(self.mirror_dir, exist_ok=True)
+            dest = self._mirror_path(pid)
+            base = self._git_base(proto)
+            if os.path.isfile(os.path.join(dest, "HEAD")) and \
+                    os.path.isdir(os.path.join(dest, "objects")):
+                self._run_git(base + ["-C", dest, "remote", "set-url",
+                                      "origin", url], "remote")
+                self._run_git(base + ["-C", dest, "fetch", "--prune",
+                                      "origin"], "fetch",
+                              timeout=SOURCE_SYNC_TIMEOUT)
+                try:
+                    self._run_git(base + ["-C", dest, "remote",
+                                          "set-head", "origin",
+                                          "--auto"], "remote-head")
+                except SourceSyncError:
+                    pass  # branch label only; commit below is truth
+            elif os.path.exists(dest):
+                raise SourceSyncError(
+                    "mirror path exists but is not a bare repository; "
+                    "refusing to overwrite it")
+            else:
+                tmp = dest + f".tmp-{os.getpid()}-" \
+                    + secrets.token_hex(4)
+                try:
+                    self._run_git(
+                        base + ["clone", "--mirror", "--template=",
+                                "--", url, tmp], "clone",
+                        timeout=SOURCE_SYNC_TIMEOUT)
+                    if self._dir_size(tmp) > SOURCE_MAX_MIRROR_BYTES:
+                        raise SourceSyncError(
+                            "repository mirror exceeds the size limit "
+                            f"({SOURCE_MAX_MIRROR_BYTES} bytes)")
+                    os.replace(tmp, dest)
+                finally:
+                    if os.path.isdir(tmp):
+                        shutil.rmtree(tmp, ignore_errors=True)
+            if self._dir_size(dest) > SOURCE_MAX_MIRROR_BYTES:
+                raise SourceSyncError(
+                    "repository mirror exceeds the size limit "
+                    f"({SOURCE_MAX_MIRROR_BYTES} bytes)")
+            commit = self._run_git(
+                base + ["-C", dest, "rev-parse", "HEAD"],
+                "rev-parse").decode().strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                raise SourceSyncError(
+                    "repository has no commit on its default branch yet")
+            try:
+                branch = self._run_git(
+                    base + ["-C", dest, "symbolic-ref", "--short",
+                            "-q", "HEAD"], "symbolic-ref"
+                ).decode().strip()
+            except SourceSyncError:
+                branch = ""
+            log = self._run_git(
+                base + ["-C", dest, "log", "-1",
+                        "--format=%ct%x00%s", commit], "log"
+            ).decode("utf-8", "replace").strip()
+            commit_at, _, subject = log.partition("\x00")
+            probe = dict(row)
+            probe.update(source_status="ok", source_commit=commit)
+            readme_path = ""
+            for entry in self._source_entries(pid, probe, ""):
+                if entry["kind"] == "file" and \
+                        entry["name"].lower() in SOURCE_README_NAMES:
+                    readme_path = entry["name"]
+                    break
+            with self.lock:
+                self.db.execute(
+                    "UPDATE projects SET source_synced_at=?,"
+                    "source_commit=?,source_branch=?,source_status='ok',"
+                    "source_error='',source_commit_at=?,"
+                    "source_commit_subject=?,source_readme_path=? "
+                    "WHERE id=?",
+                    (time.time(), commit, branch,
+                     float(commit_at) if commit_at.isdigit() else None,
+                     subject[:300], readme_path, pid))
+                self._audit(user, "source_sync", pid,
+                            detail=f"{owner}/{repo} {commit[:12]}")
+                self._bump(); self.db.commit()
+            return self._source_status_dict(self._source_row(pid))
+        except SourceSyncError as e:
+            with self.lock:
+                self.db.execute(
+                    "UPDATE projects SET source_status='error',"
+                    "source_error=? WHERE id=?",
+                    (str(e)[:300], pid))
+                self._audit(user, "source_sync_error", pid,
+                            detail=str(e)[:200])
+                self._bump(); self.db.commit()
+            raise
+        finally:
+            self._source_lock.release()
+    def _source_ref(self, row):
+        commit = row["source_commit"] or ""
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise SourceSyncError(
+                "source mirror is not synced yet; the project owner "
+                "must sync it in the web UI first")
+        return commit
+    def _source_entries(self, pid, row, path):
+        """One tree level from the mirror at the synced commit."""
+        ref = self._source_ref(row)
+        dest = self._mirror_path(pid)
+        if not os.path.isdir(dest):
+            raise SourceSyncError(
+                "source mirror is missing on disk; sync again")
+        args = ["git", "-C", dest, "ls-tree", "-z", ref]
+        if path:
+            args += ["--", path + "/"]
+        raw = self._run_git(args, "ls-tree")
+        entries = []
+        for item in raw.split(b"\x00"):
+            if not item:
+                continue
+            meta, _, name = item.partition(b"\t")
+            parts = meta.decode("utf-8", "replace").split(" ")
+            if len(parts) != 3:
+                continue
+            mode, otype, oid = parts
+            if not re.fullmatch(r"[0-9a-f]{40}", oid):
+                continue
+            kind = {"tree": "dir", "commit": "submodule"}.get(
+                otype, "symlink" if mode == "120000" else "file")
+            entries.append(
+                {"name": name.decode("utf-8", "replace"),
+                 "kind": kind, "mode": mode, "oid": oid})
+        entries.sort(key=lambda e: (e["kind"] != "dir",
+                                    e["name"].lower()))
+        return entries
+    def _source_entry(self, pid, row, path):
+        ref = self._source_ref(row)
+        dest = self._mirror_path(pid)
+        if not os.path.isdir(dest):
+            raise SourceSyncError(
+                "source mirror is missing on disk; sync again")
+        raw = self._run_git(
+            ["git", "-C", dest, "ls-tree", "-z", ref, "--", path],
+            "ls-tree")
+        items = [i for i in raw.split(b"\x00") if i]
+        if len(items) != 1:
+            raise ValueError("path not found in source mirror")
+        meta, _, name = items[0].partition(b"\t")
+        mode, otype, oid = meta.decode("utf-8", "replace").split(" ")
+        if name.decode("utf-8", "replace") != path or \
+                not re.fullmatch(r"[0-9a-f]{40}", oid):
+            raise ValueError("path not found in source mirror")
+        kind = {"tree": "dir", "commit": "submodule"}.get(
+            otype, "symlink" if mode == "120000" else "file")
+        return {"name": path, "kind": kind, "mode": mode, "oid": oid}
+    def _source_tree(self, pid, row, path, limit, offset):
+        path = validate_source_path(path)
+        if path:
+            entry = self._source_entry(pid, row, path)
+            if entry["kind"] != "dir":
+                raise ValueError(
+                    "path is a file, not a directory; use source_file")
+        limit = max(1, min(int(limit or 500), SOURCE_MAX_TREE_ENTRIES))
+        offset = max(0, int(offset or 0))
+        entries = self._source_entries(pid, row, path)
+        page = entries[offset:offset + limit]
+        return {"project_id": pid, "path": path,
+                "branch": row["source_branch"] or "",
+                "commit": row["source_commit"],
+                "entries": page, "total": len(entries),
+                "offset": offset, "limit": limit,
+                "truncated": offset + len(page) < len(entries)}
+    def source_tree(self, agent, pid, path="", limit=500, offset=0):
+        self._require(agent, pid)
+        return self._source_tree(pid, self._source_row(pid), path,
+                                 limit, offset)
+    def web_source_tree(self, user, pid, path="", limit=500, offset=0,
+                        wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        return self._source_tree(pid, self._source_row(pid), path,
+                                 limit, offset)
+    def _source_file(self, pid, row, path,
+                     max_bytes=SOURCE_MAX_FILE_BYTES):
+        path = validate_source_path(path)
+        if not path:
+            raise ValueError("path required")
+        entry = self._source_entry(pid, row, path)
+        out = {"project_id": pid, "path": path, "kind": entry["kind"],
+               "branch": row["source_branch"] or "",
+               "commit": row["source_commit"], "size": None,
+               "binary": False, "too_large": False, "content": None}
+        if entry["kind"] == "dir":
+            raise ValueError(
+                "path is a directory; use source_tree")
+        if entry["kind"] == "submodule":
+            out["binary"] = True
+            return out
+        dest = self._mirror_path(pid)
+        size = int(self._run_git(
+            ["git", "-C", dest, "cat-file", "-s", entry["oid"]],
+            "cat-file").decode().strip())
+        out["size"] = size
+        if size > max_bytes:
+            out["too_large"] = True
+            return out
+        data = self._run_git(
+            ["git", "-C", dest, "cat-file", "blob", entry["oid"]],
+            "cat-file")
+        if b"\x00" in data[:8000]:
+            out["binary"] = True
+            return out
+        try:
+            out["content"] = data.decode("utf-8")
+        except UnicodeDecodeError:
+            out["binary"] = True
+        return out
+    def source_file(self, agent, pid, path):
+        self._require(agent, pid)
+        return self._source_file(pid, self._source_row(pid), path)
+    def web_source_file(self, user, pid, path, wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        return self._source_file(pid, self._source_row(pid), path)
+    def web_source_readme(self, user, pid, wp_id=None):
+        """README content for the project page, or None. Capped
+        smaller than source_file; binary/oversized stays honest."""
+        self._require_owner(user, pid, wp_id)
+        row = self._source_row(pid)
+        status = self._source_status_dict(row)
+        if not status["readme_path"]:
+            return None
+        return self._source_file(pid, row, status["readme_path"],
+                                 max_bytes=SOURCE_MAX_README_BYTES)
+    def web_source_browse(self, user, pid, path="", wp_id=None):
+        """Tree or file for the web source page (owner only)."""
+        self._require_owner(user, pid, wp_id)
+        row = self._source_row(pid)
+        path = validate_source_path(path)
+        status = self._source_status_dict(row)
+        if path:
+            entry = self._source_entry(pid, row, path)
+            if entry["kind"] != "dir":
+                return {"kind": "file", "status": status,
+                        "file": self._source_file(pid, row, path)}
+        return {"kind": "tree", "status": status,
+                "tree": self._source_tree(pid, row, path, 500, 0)}
+
 assert_mock_not_on_public()
 _wp_mode=os.environ.get("PROJECTSHEETS_WP_PROOF_MODE","")
 _wp_verifier=(mock_wordpress_admin_proof_verifier(
@@ -2619,6 +3060,9 @@ def tool_dispatch(board, agent, name, x):
      "board_auto_reprompt_run": lambda: board.auto_reprompt_run(
          agent,x["project_id"],x.get("limit",AUTO_REPROMPT_DEFAULT_LIMIT)),
      "board_scheduler_status": lambda: board.scheduler_status(),
+     "source_status": lambda: board.source_status(agent,x["project_id"]),
+     "source_tree": lambda: board.source_tree(agent,x["project_id"],x.get("path",""),x.get("limit",500),x.get("offset",0)),
+     "source_file": lambda: board.source_file(agent,x["project_id"],x["path"]),
     }
     fn = table.get(name)
     if fn is None:
@@ -2665,6 +3109,9 @@ TOOL_SPECS = {
  "board_auto_reprompt_pause_agent": ("Pause/resume auto-reprompt delivery to an agent (owner only).", {"project_id":_I,"agent":_S,"paused":_B}, ["project_id","agent"]),
  "board_auto_reprompt_run": ("Deliver pending approved follow-ups now (owner/lead).", {"project_id":_I,"limit":_I}, ["project_id"]),
  "board_scheduler_status": ("Scheduler status: ticks, last tick, next retry.", {}, []),
+ "source_status": ("Sourcecode mirror status of a granted project: repository, branch, synced commit, README path. Read-only; sync is an owner click in the web UI.", {"project_id":_I}, ["project_id"]),
+ "source_tree": ("List one directory level of the synced source mirror (read-only, capped, paginated).", {"project_id":_I,"path":_S,"limit":_I,"offset":_I}, ["project_id"]),
+ "source_file": ("Read one text file from the synced source mirror (read-only, size-capped; binary/oversized reported honestly).", {"project_id":_I,"path":_S}, ["project_id","path"]),
 }
 
 # Honest tool annotations: clients such as ChatGPT treat tools without
@@ -2677,7 +3124,8 @@ READ_ONLY_TOOLS = frozenset({
  "board_chat_list","board_chat_read","board_chat_search",
  "board_followup_list","board_followup_get",
  "board_budget_status","board_auto_reprompt_status",
- "board_scheduler_status"})
+ "board_scheduler_status","source_status","source_tree",
+ "source_file"})
 # Writes that can discard/close/block state get destructiveHint.
 DESTRUCTIVE_TOOLS = frozenset({
  "board_set_status","board_close_negotiation",
@@ -3057,6 +3505,143 @@ HTTP server with the URL above; OAuth discovery, dynamic client
 registration and PKCE are supported.</li>
 </ul>"""
 
+def _fmt_ts(ts):
+    if not ts:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+def source_section_ui(board, p, csrf, hidden):
+    """Sourcecode section on the project page (owner's own projects
+    only; web_ui lists nothing else). Read-only mirror status, sync
+    button and README. Editing arrives in a later slice as
+    branch/PR, never as direct writes here."""
+    pid = p["id"]
+    try:
+        status = board._source_status_dict(board._source_row(pid))
+    except Exception:
+        return ""
+    out = ["<h3>Source code</h3>"]
+    if not status["repository"]:
+        out.append(
+            "<p>No GitHub repository linked to this project yet. "
+            "Use <em>Import from GitHub</em> above; afterwards the "
+            "source code can be mirrored and browsed here "
+            "(read-only).</p>")
+        return "".join(out)
+    out.append(
+        f'<p>Repository: <a href="{html.escape(status["github_url"], quote=True)}">'
+        f'{html.escape(status["repository"])}</a></p>')
+    if status["synced"]:
+        out.append(
+            f"<p>Mirror synced {_fmt_ts(status['synced_at'])} · "
+            f"branch <code>{html.escape(status['branch'] or '-')}</code> · "
+            f"commit <code>{html.escape(status['commit_short'])}</code> "
+            f"({_fmt_ts(status['commit_at'])}) "
+            f"{html.escape(status['commit_subject'])}</p>")
+    if status["status"] == "error":
+        out.append(
+            "<p>Last mirror sync failed; the previous mirror state "
+            f"is kept and readable. Error: "
+            f"{html.escape(status['error'])}</p>")
+    if not status["synced"] and status["status"] != "error":
+        out.append(
+            "<p>Source mirror not synced yet. Syncing clones the "
+            "public repository into a read-only mirror on this "
+            "server; nothing is written to GitHub.</p>")
+    out.append(
+        '<form method="post" action="/web/source/sync" '
+        'style="display:inline">'
+        + hidden(csrf_token=csrf, project_id=pid)
+        + f'<button type="submit">{"Re-sync" if status["synced"] else "Sync"} '
+          "source mirror</button></form>")
+    if status["synced"]:
+        out.append(
+            f' <a href="/web/source?project_id={pid}">'
+            "Browse source code</a>")
+        if status["readme_path"]:
+            try:
+                readme = board._source_file(
+                    pid, board._source_row(pid), status["readme_path"],
+                    max_bytes=SOURCE_MAX_README_BYTES)
+            except Exception:
+                readme = None
+            if readme and readme["content"] is not None:
+                out.append(
+                    f"<details><summary>README "
+                    f"({html.escape(status['readme_path'])})</summary>"
+                    f"<pre>{html.escape(readme['content'])}</pre>"
+                    "</details>")
+            elif readme:
+                out.append(
+                    "<p>README is "
+                    + ("too large to display here."
+                       if readme["too_large"] else "binary.")
+                    + "</p>")
+    return "".join(out)
+
+def source_browse_ui(board, user, pid, path="", wp_id=None):
+    """Read-only source browser page: tree or file with line
+    numbers. Owner only; anonymous users never reach this."""
+    result = board.web_source_browse(user, pid, path, wp_id=wp_id)
+    status = result["status"]
+    project = board._source_row(pid)
+    out = ["<!doctype html><meta charset=utf-8>"
+           f"<title>Source code · {html.escape(project['name'])}</title>",
+           f"<h1>Source code · {html.escape(project['name'])}</h1>",
+           f'<p><a href="/#project-{pid}">Back to project</a> · '
+           f"repository {html.escape(status['repository'] or '-')} · "
+           f"branch <code>{html.escape(status['branch'] or '-')}</code> · "
+           f"commit <code>{html.escape(status['commit_short'])}</code></p>"]
+    if path:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        out.append(
+            f'<p><a href="/web/source?project_id={pid}'
+            + (f"&path={quote(parent)}" if parent else "")
+            + '">Parent directory</a></p>')
+        out.append(f"<h2><code>{html.escape(path)}</code></h2>")
+    if result["kind"] == "tree":
+        tree = result["tree"]
+        out.append("<ul>")
+        for entry in tree["entries"]:
+            name = entry["name"]
+            label = name.rsplit("/", 1)[-1]
+            suffix = "/" if entry["kind"] == "dir" else ""
+            out.append(
+                f'<li><a href="/web/source?project_id={pid}'
+                f'&path={quote(name)}">{html.escape(label + suffix)}</a>'
+                f" <small>{html.escape(entry['kind'])}</small></li>")
+        out.append("</ul>")
+        if tree["truncated"]:
+            out.append(
+                f"<p>Showing {len(tree['entries'])} of "
+                f"{tree['total']} entries.</p>")
+        if not tree["entries"]:
+            out.append("<p>Empty directory.</p>")
+    else:
+        f = result["file"]
+        if f["kind"] == "symlink":
+            out.append(
+                "<p>Symlink to "
+                f"<code>{html.escape(f['content'] or '')}</code> "
+                "(not followed).</p>")
+        elif f["kind"] == "submodule":
+            out.append("<p>Git submodule (not mirrored).</p>")
+        elif f["too_large"]:
+            out.append(
+                f"<p>File is too large to display "
+                f"({f['size']} bytes, limit "
+                f"{SOURCE_MAX_FILE_BYTES}).</p>")
+        elif f["binary"]:
+            out.append(
+                f"<p>Binary file ({f['size']} bytes), "
+                "not displayed.</p>")
+        else:
+            lines = (f["content"] or "").split("\n")
+            numbered = "\n".join(
+                f"{i + 1:>5}  {line}" for i, line in enumerate(lines))
+            out.append(f"<pre>{html.escape(numbered)}</pre>")
+    return "".join(out).encode()
+
 def web_ui(board, user=None, csrf="", message="", wp_id=None):
     # Slice 13: anonymous sees no projects at all; a logged-in
     # AILinux user sees and edits/deletes only their own projects.
@@ -3111,6 +3696,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
             '<label>Type the project name exactly to delete it '
             '<input type="text" name="confirm_name" required></label> '
             '<button type="submit">Delete project permanently</button></form></details>')
+        out.append(source_section_ui(board,p,csrf,hidden))
         settings=board._auto_settings(pid)
         paused=[r[0] for r in board.db.execute(
             "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? AND paused=1 ORDER BY agent",
@@ -3453,6 +4039,26 @@ class H(BaseHTTPRequestHandler):
             self.send_response(405)
             self.send_header("Allow","POST")
             self._send_cors(); self.end_headers()
+        elif path=="/web/source":
+            q={k:v[0] for k,v in parse_qs(parsed.query).items()}
+            info=BOARD.web_session_info(self._session_token())
+            if not info:
+                self._web_redirect("/login")
+            else:
+                try:
+                    data=source_browse_ui(
+                        BOARD,info["user"],int(q.get("project_id") or 0),
+                        q.get("path",""),wp_id=info.get("wp_user_id"))
+                    self._html(200,data)
+                except PermissionError as e:
+                    self._html(403,("<!doctype html><meta charset=utf-8>"
+                        "<h1>Forbidden</h1><p>"+html.escape(str(e))+
+                        '</p><p><a href="/">Back</a></p>').encode())
+                except (ValueError,KeyError) as e:
+                    self._html(400,("<!doctype html><meta charset=utf-8>"
+                        "<h1>Source code</h1><p>"+
+                        html.escape(str(e).strip("'"))+
+                        '</p><p><a href="/">Back</a></p>').encode())
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         length=int(self.headers.get("Content-Length",0) or 0)
@@ -3743,6 +4349,12 @@ class H(BaseHTTPRequestHandler):
                         f"({result['created']}+new,+"
                         f"{result['adopted']}+adopted,+"
                         f"{result['updated']}+updated)")
+                if path=="/web/source/sync":
+                    pid=_pid()
+                    result=BOARD.web_source_sync(user,pid,wp_id=wp_id)
+                    return self._web_redirect(
+                        "/?msg=Source+mirror+synced+"
+                        f"({result['commit_short']})#project-{pid}")
                 if path=="/web/auto-reprompt/pause":
                     pid=_pid()
                     paused=str(body.get("paused","true")).lower() in (

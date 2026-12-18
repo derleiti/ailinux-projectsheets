@@ -229,3 +229,27 @@ Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
   Nicht-Admin-Testkonto: Consent zeigt vor Login keine Projekte,
   nach Login nur eigene, Web-UI Edit/Delete, KI-Connect mit Grant
   nur auf eigene Projekte.
+
+## Token Introspection P1 (Draft, flag default off)
+
+`POST /oauth/introspect` (RFC 7662) exists behind a feature flag and is
+**off by default**: while off it returns 404 and discovery does not
+advertise it. Enabling is an owner deploy decision, in this order:
+register the resource server as a confidential client
+(`client_secret_basic`, secret returned once, only its SHA-256 hash is
+stored), set `PROJECTSHEETS_INTROSPECTION_CLIENTS=<client_id>[,...]`,
+optionally `PROJECTSHEETS_INTROSPECTION_RESOURCES=<resource-url>[,...]`
+(default: the MCP resource) and
+`PROJECTSHEETS_INTROSPECTION_RATE_PER_MINUTE` (default 600), then
+`PROJECTSHEETS_INTROSPECTION_ENABLED=1` and restart.
+
+Callers authenticate with HTTP Basic only; public clients and
+non-allowlisted clients are rejected (401/403). Every inactive token
+(unknown, expired, revoked, refresh token, foreign resource) returns
+exactly `{"active": false}`. Active responses carry `iss`, `sub`
+(agent identity), `client_id`, `aud`, `scope`, `exp`/`iat`/`nbf`,
+`token_type` and `granted_projects` (consented projects intersected
+with live grants, so grant revocation is immediate). Tokens and caller
+secrets are never logged or audited. New scopes/consent
+(`projectsheets:read/write/admin`) are a later slice (P3); P1 changes
+nothing for existing clients while the flag is off.

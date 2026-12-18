@@ -108,6 +108,19 @@ status and gate events appear as chat system messages
 (`kind=claim|status|gate`, author `system`, entry references, no chat
 budget, they prompt nobody).
 
+Queue status: an entry assigned to an agent but not started yet is
+`in_queue` with `assigned_agent`/`assigned_at`/`assigned_source`
+visible in `board_list_entries`/`board_get_entry` and as an
+"In queue · <agent>" badge in the web UI (overview counts in-queue
+and in-work). Owner/lead assign via `board_assign_entry` (empty
+target withdraws); approving a follow-up queues its referenced
+non-gate entry for the target, and auto-reprompt deliveries are
+created already queued. Only the assigned agent can claim a queued
+entry (owner/lead override); claim sets `in_arbeit`, release/expiry
+of an assigned entry returns it to `in_queue`, and the scheduler
+returns entries queued longer than 24h (`QUEUE_TTL`) to `offen`.
+Draft follow-ups do not queue anything; only approved ones do.
+
 Slice 8 makes it connectable by a standard MCP client: streamable-HTTP
 MCP on `POST /v1/mcp` (JSON-RPC 2.0 `initialize` with protocolVersion
 negotiation, `notifications/initialized` -> 202, `ping`, `tools/list`
@@ -277,7 +290,7 @@ code" opens a read-only tree/file browser (line numbers, binary and
 oversized files reported honestly, symlinks shown, never followed).
 Agents with a project grant get the same read surface as MCP tools
 `source_status`, `source_tree`, `source_file` (all
-`readOnlyHint: true`, 39 tools total). Paths are validated and only
+`readOnlyHint: true`, 40 tools total). Paths are validated and only
 ever handed to `git ls-tree`/`cat-file` at the synced commit inside
 the mirror. Editing arrives in a later slice as branch/PR with
 tests and owner gates; nothing here writes to GitHub or production.

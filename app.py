@@ -88,12 +88,16 @@ MCP_INSTRUCTIONS = (
     "communication. Claim work before doing it (one active claim per "
     "entry), mark done only with evidence, and never approve gates, "
     "merges, releases, deploys, deletions or costs yourself: those need "
-    "the human owner. Follow-up prompts never approve anything.")
+    "the human owner. Follow-up prompts never approve anything. "
+    "Entries with status in_queue are assigned to the named agent and "
+    "waiting; do not claim another agent's queued entry. in_arbeit "
+    "means an agent is actively working on it.")
 
 STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
-STATUSES = {"offen","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
+STATUSES = {"offen","in_queue","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
 PRIORITIES = {"niedrig","normal","hoch","kritisch"}
 CLAIM_TTL = 15*60
+QUEUE_TTL = 24*3600  # assigned but unclaimed -> back to offen
 NEGOTIATION_WINDOW = 10*60
 DECISION_RULES = {"lead", "confidence"}
 CHAT_MAX_LENGTH = 4000
@@ -383,6 +387,11 @@ class Board:
                               ("projects","source_commit_subject",
                                "TEXT DEFAULT ''"),
                               ("projects","source_readme_path",
+                               "TEXT DEFAULT ''"),
+                              ("entries","assigned_agent",
+                               "TEXT DEFAULT ''"),
+                              ("entries","assigned_at","REAL"),
+                              ("entries","assigned_source",
                                "TEXT DEFAULT ''")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -637,11 +646,16 @@ class Board:
         if status=="erledigt" and not e["evidence"].strip():
             raise ValueError("erledigt requires evidence")
         if status=="verworfen" and not reason: raise ValueError("verworfen requires reason")
+        if status=="in_queue" and not (e["assigned_agent"] or ""):
+            raise ValueError("in_queue requires an assignment: use board_assign_entry")
         if e["gate"] and status in ("erledigt","verworfen") and self.role(agent,e["project_id"])!="owner":
             raise PermissionError("gate entry: only owner can close")
         self._budget_check(agent,e["project_id"],"write")
         with self.lock:
-            self.db.execute("UPDATE entries SET status=?,version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
+            if status=="offen":
+                self.db.execute("UPDATE entries SET status=?,assigned_agent='',assigned_at=NULL,assigned_source='',version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
+            else:
+                self.db.execute("UPDATE entries SET status=?,version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
             if status in ("erledigt","verworfen"):
                 self.db.execute("UPDATE claims SET active=0 WHERE entry_id=? AND active=1",(eid,))
             self._budget_record(agent,e["project_id"],"write")
@@ -654,7 +668,13 @@ class Board:
     # Claims
     def claim(self, agent, eid, ttl=CLAIM_TTL):
         e=self._entry(eid); self._require_ack(agent,e["project_id"])
-        self.expire_claims(); self.expire_negotiations()
+        self.expire_claims(); self.expire_negotiations(); self.expire_queue()
+        e=self._entry(eid)
+        if e["status"]=="in_queue" and (e["assigned_agent"] or "") not in ("",agent,"team") \
+                and self.role(agent,e["project_id"]) not in ("owner","lead"):
+            raise PermissionError(
+                f"entry is in queue for {e['assigned_agent']}: only that agent "
+                "or owner/lead override can claim it")
         if self._negotiation(eid):
             raise PermissionError("negotiation open: place a bid instead of first-responder claim")
         if e["status"] in ("erledigt","verworfen"):
@@ -668,7 +688,7 @@ class Board:
             except sqlite3.IntegrityError:
                 holder=self.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(eid,)).fetchone()
                 raise PermissionError(f"already claimed by {holder[0] if holder else '?'}")
-            self.db.execute("UPDATE entries SET status='in_arbeit',updated_at=? WHERE id=? AND status IN ('offen','geclaimt')",(now,eid))
+            self.db.execute("UPDATE entries SET status='in_arbeit',updated_at=? WHERE id=? AND status IN ('offen','geclaimt','in_queue')",(now,eid))
             self._budget_record(agent,e["project_id"],"write")
             self._system_message(e["project_id"],"claim",
                 f"Claim: {agent} arbeitet an Eintrag #{eid} '{e['title']}' "
@@ -691,11 +711,12 @@ class Board:
             raise PermissionError("not your claim")
         with self.lock:
             self.db.execute("UPDATE claims SET active=0,note=? WHERE id=?",(reason,claim_id))
-            self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status IN ('geclaimt','in_arbeit')",(c["entry_id"],))
+            back=self._after_claim_end(c["entry_id"])
             _e=self._entry(c["entry_id"])
             self._system_message(_e["project_id"],"claim",
                 f"Claim freigegeben: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']}"
-                f"{' Grund: '+reason if reason else ''}. Wieder offen für First-Responder/Bids.",
+                f"{' Grund: '+reason if reason else ''}. "
+                f"{'Zurück in die Queue für '+_e['assigned_agent']+'.' if back=='in_queue' else 'Wieder offen für First-Responder/Bids.'}",
                 [c["entry_id"]])
             self._audit(agent,"claim_release",_e["project_id"],c["entry_id"],reason)
             self._bump(); self.db.commit()
@@ -706,13 +727,94 @@ class Board:
             rows=self.db.execute("SELECT * FROM claims WHERE active=1 AND expires_at<?",(now,)).fetchall()
             for c in rows:
                 self.db.execute("UPDATE claims SET active=0,note='heartbeat expired' WHERE id=?",(c["id"],))
-                self.db.execute("UPDATE entries SET status='offen' WHERE id=? AND status IN ('geclaimt','in_arbeit')",(c["entry_id"],))
+                back=self._after_claim_end(c["entry_id"],now)
                 _e=self._entry(c["entry_id"])
                 self._system_message(_e["project_id"],"claim",
                     f"Claim abgelaufen: Eintrag #{c['entry_id']} '{_e['title']}' von {c['agent']} "
-                    "(kein Heartbeat). Wieder offen.",[c["entry_id"]],now=now)
+                    f"(kein Heartbeat). {'Zurück in die Queue für '+_e['assigned_agent']+'.' if back=='in_queue' else 'Wieder offen.'}",
+                    [c["entry_id"]],now=now)
                 self._audit("system","claim_expired",_e["project_id"],c["entry_id"],c["agent"])
                 expired.append(c["id"])
+            if expired: self._bump(); self.db.commit()
+        return expired
+    def _after_claim_end(self, eid, now=None):
+        """Caller holds lock. Assigned entries go back to in_queue
+        (fresh queue window), unassigned back to offen."""
+        now=time.time() if now is None else now
+        e=self._entry(eid)
+        if e["status"] not in ("geclaimt","in_arbeit"):
+            return e["status"]
+        if e["assigned_agent"]:
+            self.db.execute(
+                "UPDATE entries SET status='in_queue',assigned_at=?,updated_at=? WHERE id=?",
+                (now,now,eid))
+            return "in_queue"
+        self.db.execute(
+            "UPDATE entries SET status='offen',updated_at=? WHERE id=?",(now,eid))
+        return "offen"
+    def assign_entry(self, agent, eid, target, source="owner", now=None):
+        """Owner/lead assignment: offen -> in_queue for target agent.
+        Empty target withdraws the assignment (-> offen). The queued
+        agent claims to start (in_arbeit); others are rejected."""
+        e=self._entry(eid); pid=e["project_id"]; self._require_ack(agent,pid)
+        if self.role(agent,pid) not in ("owner","lead"):
+            raise PermissionError("only owner/lead assign entries to the queue")
+        target=str(target or "").strip(); source=str(source or "owner").strip()[:80]
+        self._check_secret(target,source)
+        if e["status"] in ("erledigt","verworfen"):
+            raise PermissionError("entry is closed")
+        if self.db.execute("SELECT 1 FROM claims WHERE entry_id=? AND active=1",
+                           (eid,)).fetchone():
+            raise PermissionError("entry already claimed (in_arbeit)")
+        if e["status"] not in ("offen","in_queue"):
+            raise PermissionError(f"cannot queue entry with status {e['status']}")
+        if target and not self.can_read(target,pid):
+            raise ValueError(f"agent {target!r} has no grant in this project")
+        self._budget_check(agent,pid,"write")
+        now=time.time() if now is None else now
+        with self.lock:
+            if target:
+                self.db.execute(
+                    "UPDATE entries SET status='in_queue',assigned_agent=?,"
+                    "assigned_at=?,assigned_source=?,version=version+1,updated_at=? WHERE id=?",
+                    (target,now,source,now,eid))
+                action="entry_assign"
+                msg=(f"Queue: Eintrag #{eid} '{e['title']}' zugewiesen an {target} "
+                     f"von {agent} (Quelle {source}). Status in_queue, "
+                     "Claim startet die Arbeit.")
+            else:
+                self.db.execute(
+                    "UPDATE entries SET status='offen',assigned_agent='',"
+                    "assigned_at=NULL,assigned_source='',version=version+1,updated_at=? WHERE id=?",
+                    (now,eid))
+                action="entry_unassign"
+                msg=(f"Queue: Zuweisung für Eintrag #{eid} '{e['title']}' "
+                     f"zurückgezogen von {agent}. Wieder offen.")
+            self._budget_record(agent,pid,"write")
+            self._system_message(pid,"status",msg,[eid],now=now)
+            self._audit(agent,action,pid,eid,f"target={target} source={source}")
+            self._bump(); self.db.commit()
+        return self.get_entry(agent,eid)
+    def expire_queue(self, now=None):
+        """Queue timeout: assigned but unclaimed for QUEUE_TTL -> offen."""
+        now=time.time() if now is None else now; expired=[]
+        with self.lock:
+            rows=self.db.execute(
+                "SELECT * FROM entries WHERE status='in_queue' "
+                "AND assigned_at IS NOT NULL AND assigned_at<?",
+                (now-QUEUE_TTL,)).fetchall()
+            for e in rows:
+                self.db.execute(
+                    "UPDATE entries SET status='offen',assigned_agent='',"
+                    "assigned_at=NULL,assigned_source='',updated_at=? WHERE id=?",
+                    (now,e["id"]))
+                self._system_message(e["project_id"],"status",
+                    f"Queue abgelaufen: Eintrag #{e['id']} '{e['title']}' war "
+                    f"{e['assigned_agent']} zugewiesen, kein Claim innerhalb "
+                    f"von {QUEUE_TTL//3600}h. Wieder offen.",[e["id"]],now=now)
+                self._audit("system","queue_expired",e["project_id"],e["id"],
+                            e["assigned_agent"] or "")
+                expired.append(e["id"])
             if expired: self._bump(); self.db.commit()
         return expired
     # Negotiation / bids (Slice 2). First-responder claim above stays the
@@ -797,8 +899,10 @@ class Board:
             "INSERT INTO claims(entry_id,agent,claimed_at,heartbeat_at,expires_at,note) VALUES(?,?,?,?,?,?)",
             (neg["entry_id"],winner,now,now,now+CLAIM_TTL,f"negotiation {neg['id']}"))
         claim_id=cur.lastrowid
-        self.db.execute("UPDATE entries SET status='in_arbeit',updated_at=? WHERE id=?",
-                        (now,neg["entry_id"]))
+        self.db.execute(
+            "UPDATE entries SET status='in_arbeit',assigned_agent=?,assigned_at=?,"
+            "assigned_source=?,updated_at=? WHERE id=?",
+            (winner,now,f"negotiation:{neg['id']}",now,neg["entry_id"]))
         self.db.execute(
             "UPDATE negotiations SET status='entschieden',winner_agent=?,decided_by=?,decided_at=?,reason=? WHERE id=?",
             (winner,decided_by,now,reason,neg["id"]))
@@ -1036,6 +1140,21 @@ class Board:
                 (agent,time.time(),time.time(),fid))
             self._audit(agent,"followup_approve",pid,f["entry_ref"],
                         f"followup={fid} target={f['target']}")
+            if f["entry_ref"] and f["target"]!="team" and self.can_read(f["target"],pid):
+                ref=self.db.execute("SELECT status,title,gate FROM entries WHERE id=?",
+                                    (f["entry_ref"],)).fetchone()
+                if ref and ref["status"]=="offen" and not ref["gate"]:  # gates wait for owner, never queued
+                    now=time.time()
+                    self.db.execute(
+                        "UPDATE entries SET status='in_queue',assigned_agent=?,"
+                        "assigned_at=?,assigned_source=?,updated_at=? WHERE id=?",
+                        (f["target"],now,f"followup:{fid}",now,f["entry_ref"]))
+                    self._system_message(pid,"status",
+                        f"Queue: Eintrag #{f['entry_ref']} '{ref['title']}' "
+                        f"zugewiesen an {f['target']} (Folgeprompt #{fid} "
+                        "freigegeben). Status in_queue.",[f["entry_ref"]],now=now)
+                    self._audit(agent,"entry_assign",pid,f["entry_ref"],
+                                f"target={f['target']} source=followup:{fid}")
             self._bump(); self.db.commit()
         result=self.followup_get(agent,fid)
         # Slice 5: approval may trigger rule-based delivery, but only if
@@ -1218,11 +1337,18 @@ class Board:
                   "Antwort muss als Board-Update enden (Eintrag, Evidence, Status "
                   "oder neuer Folgeprompt mit Tiefe+1), nicht nur Chat-Text.")
             self._check_secret(title,body)
+            queued=f["target"]!="team"
             cur=self.db.execute(
                 "INSERT INTO entries(project_id,sheet,title,body,author,priority,gate,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "status,assigned_agent,assigned_at,assigned_source,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid,"todo",f"[Auto-Reprompt] {title}"[:200],body,"system",
-                 "normal","",now,now))
+                 "normal","",
+                 "in_queue" if queued else "offen",
+                 f["target"] if queued else "",
+                 now if queued else None,
+                 f"auto_reprompt:{fid}" if queued else "",
+                 now,now))
             entry_id=cur.lastrowid
             refs=[entry_id]+([f["entry_ref"]] if f["entry_ref"] else [])
             chat_body=(f"Auto-Reprompt: Folgeprompt #{fid} an {f['target']} zugestellt "
@@ -1293,6 +1419,7 @@ class Board:
             raise ValueError("limit_per_project must be a positive integer")
         limit_per_project=min(limit_per_project,AUTO_REPROMPT_MAX_LIMIT)
         expired_claims=self.expire_claims(now)
+        expired_queue=self.expire_queue(now)
         expired_negotiations=self.expire_negotiations(now)
         delivered=[]; skipped=[]; projects=[]
         pids=[r[0] for r in self.db.execute(
@@ -1320,6 +1447,7 @@ class Board:
         return {"now":now,"projects_checked":projects,"delivered":delivered,
                 "skipped":skipped,"next_retry_after":next_retry,
                 "expired_claims":expired_claims,
+                "expired_queue":expired_queue,
                 "expired_negotiations":expired_negotiations}
     def start_scheduler(self, interval_seconds=SCHEDULER_DEFAULT_INTERVAL):
         if isinstance(interval_seconds,bool) or not isinstance(interval_seconds,(int,float)) \
@@ -3024,6 +3152,8 @@ def tool_dispatch(board, agent, name, x):
      "board_add_evidence": lambda: board.add_evidence(agent,x["entry_id"],x["evidence"]),
      "board_set_status": lambda: board.set_status(agent,x["entry_id"],x["status"],x.get("reason","")),
      "board_claim": lambda: {"claim_id":board.claim(agent,x["entry_id"])},
+     "board_assign_entry": lambda: board.assign_entry(
+         agent,x["entry_id"],x.get("target",""),x.get("source","owner")),
      "board_heartbeat": lambda: board.heartbeat(agent,x["claim_id"],x.get("note","")),
      "board_release_claim": lambda: board.release_claim(agent,x["claim_id"],x.get("reason","")),
      "board_audit": lambda: board.audit_list(agent,x["project_id"],x.get("limit",100)),
@@ -3089,7 +3219,8 @@ TOOL_SPECS = {
  "board_update_entry": ("Update entry fields with optimistic locking (version).", {"entry_id":_I,"fields":_O,"version":_I}, ["entry_id","fields","version"]),
  "board_add_evidence": ("Attach evidence text to an entry (required to mark done).", {"entry_id":_I,"evidence":_S}, ["entry_id","evidence"]),
  "board_set_status": ("Set entry status; done needs evidence, gate entries only owner closes, discarded needs reason.", {"entry_id":_I,"status":_S,"reason":_S}, ["entry_id","status"]),
- "board_claim": ("Claim an entry (exactly one active claim, first responder).", {"entry_id":_I}, ["entry_id"]),
+ "board_claim": ("Claim an entry (exactly one active claim, first responder; in_queue entries only by the assigned agent or owner/lead override).", {"entry_id":_I}, ["entry_id"]),
+ "board_assign_entry": ("Assign an entry to an agent's queue (owner/lead; status in_queue, assigned agent visible; empty target withdraws the assignment).", {"entry_id":_I,"target":_S,"source":_S}, ["entry_id","target"]),
  "board_heartbeat": ("Extend my claim heartbeat.", {"claim_id":_I,"note":_S}, ["claim_id"]),
  "board_release_claim": ("Release my claim.", {"claim_id":_I,"reason":_S}, ["claim_id"]),
  "board_audit": ("Append-only audit log of a project.", {"project_id":_I,"limit":_I}, ["project_id"]),
@@ -3140,6 +3271,7 @@ DESTRUCTIVE_TOOLS = frozenset({
 # Writes where repeating the same call is safe.
 IDEMPOTENT_TOOLS = frozenset({
  "board_ack_brief","board_heartbeat","board_release_claim",
+ "board_assign_entry",
  "board_followup_approve","board_followup_complete",
  "board_budget_set","board_auto_reprompt_set",
  "board_auto_reprompt_pause_agent"})
@@ -3777,7 +3909,8 @@ UI_LABELS = {
     "ziele": "Goals", "status": "Status", "todo": "Tasks",
     "design": "Design", "implementierung": "Implementation",
     "chat": "Chat", "folgeprompts": "Prompts", "audit": "Audit",
-    "offen": "open", "geclaimt": "claimed", "in_arbeit": "in progress",
+    "offen": "open", "in_queue": "in queue", "geclaimt": "claimed",
+    "in_arbeit": "in progress",
     "blockiert": "blocked", "erledigt": "done", "verworfen": "discarded",
     "niedrig": "low", "hoch": "high", "kritisch": "critical",
     "entwurf": "draft", "freigegeben": "approved",
@@ -3847,7 +3980,7 @@ UI_TABS = [("overview", "Overview"), ("projects", "Projects"),
            ("audit", "Audit"), ("source", "Source code"),
            ("connect", "Connect AI"), ("settings", "Settings")]
 UI_TAB_KEYS = {k for k, _ in UI_TABS}
-OPEN_STATUSES = ("offen", "geclaimt", "in_arbeit", "blockiert")
+OPEN_STATUSES = ("offen", "in_queue", "geclaimt", "in_arbeit", "blockiert")
 
 def _tab_url(tab, project_id=None, q=""):
     params = {"tab": tab}
@@ -3868,7 +4001,14 @@ def _entry_badges(e, project_name=""):
     kind = ("done" if status == "erledigt" else
             "blocked" if status == "blockiert" else
             "open" if status in OPEN_STATUSES else "")
-    out.append(_badge(_label(status), kind))
+    assigned = e["assigned_agent"] if "assigned_agent" in e.keys() else ""
+    claim_agent = e["claim_agent"] if "claim_agent" in e.keys() else None
+    if status == "in_queue" and assigned:
+        out.append(_badge(f"In queue \u00b7 {assigned}", kind))
+    elif status == "in_arbeit" and (claim_agent or assigned):
+        out.append(_badge(f"In work \u00b7 {claim_agent or assigned}", kind))
+    else:
+        out.append(_badge(_label(status), kind))
     if e["priority"] in ("hoch", "kritisch"):
         out.append(_badge(_label(e["priority"]) + " priority",
                           "critical" if e["priority"] == "kritisch"
@@ -3920,6 +4060,7 @@ def _entry_card(board, e, csrf, project_name=""):
            f'<h3>{html.escape(e["title"])}</h3>'
            f'<p class="muted small">by {html.escape(e["author"])}'
            f'{" · claimed by " + html.escape(claim[0]) if claim else ""}'
+           f'{" · in queue for " + html.escape(e["assigned_agent"]) if e["status"] == "in_queue" and e["assigned_agent"] else ""}'
            f' · updated {when}{bids}</p>']
     short, cut = _truncate(e["body"])
     if short:
@@ -4268,7 +4409,8 @@ def _counts(board, project_ids):
     """Aggregate counts for the tab badges and highlight cards."""
     if not project_ids:
         return {"projects": 0, "open_todo": 0, "gates": 0, "hot": 0,
-                "blocked": 0, "sheets": {}, "latest": None}
+                "blocked": 0, "in_queue": 0, "in_work": 0,
+                "sheets": {}, "latest": None}
     marks = ",".join("?" * len(project_ids))
     open_marks = ",".join("?" * len(OPEN_STATUSES))
     row = board.db.execute(
@@ -4277,7 +4419,8 @@ def _counts(board, project_ids):
         f"SUM(gate!='' AND status IN ({open_marks})), "
         f"SUM(priority IN ('hoch','kritisch') "
         f"    AND status IN ({open_marks})), "
-        f"SUM(status='blockiert'), MAX(updated_at) "
+        f"SUM(status='blockiert'), SUM(status='in_queue'), "
+        f"SUM(status='in_arbeit'), MAX(updated_at) "
         f"FROM entries WHERE project_id IN ({marks})",
         list(OPEN_STATUSES) * 3 + list(project_ids)).fetchone()
     sheets = {r[0]: r[1] for r in board.db.execute(
@@ -4287,7 +4430,8 @@ def _counts(board, project_ids):
     return {"projects": len(project_ids),
             "open_todo": row[0] or 0, "gates": row[1] or 0,
             "hot": row[2] or 0, "blocked": row[3] or 0,
-            "sheets": sheets, "latest": row[4]}
+            "in_queue": row[4] or 0, "in_work": row[5] or 0,
+            "sheets": sheets, "latest": row[6]}
 
 def _project_counts(board, pid):
     open_marks = ",".join("?" * len(OPEN_STATUSES))
@@ -4370,8 +4514,8 @@ def _entries_query(board, project_ids, sheet=None, extra="",
         args.append(sheet)
     sql += extra
     sql += (" ORDER BY CASE status WHEN 'blockiert' THEN 0 "
-            "WHEN 'offen' THEN 1 WHEN 'geclaimt' THEN 2 "
-            "WHEN 'in_arbeit' THEN 3 ELSE 4 END, "
+            "WHEN 'offen' THEN 1 WHEN 'in_queue' THEN 2 "
+            "WHEN 'geclaimt' THEN 3 WHEN 'in_arbeit' THEN 4 ELSE 5 END, "
             "CASE priority WHEN 'kritisch' THEN 0 WHEN 'hoch' THEN 1 "
             "WHEN 'normal' THEN 2 ELSE 3 END, "
             "gate='' , id DESC LIMIT ?")
@@ -4533,6 +4677,8 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
              counts["hot"] > 0),
             (counts["blocked"], "Blocked", "todo",
              counts["blocked"] > 0),
+            (counts["in_queue"], "In queue (assigned)", "todo", False),
+            (counts["in_work"], "In work", "todo", False),
         ]
         out.append('<div class="stats">')
         for num, label, target, hot in stats:

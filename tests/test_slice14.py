@@ -131,7 +131,7 @@ class ConsentDoubleSubmitHttp(unittest.TestCase):
         self.assertEqual(401, status)
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         self.assertNotIn(b'"error"', data)
-        self.assertIn("Anmeldung".encode(), data)
+        self.assertIn("sign-in".encode(), data)
         # expired real session: same human-readable 401
         cookie = self.login_cookie(rid)
         token = cookie.split("=", 1)[1]

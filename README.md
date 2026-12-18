@@ -161,7 +161,7 @@ Rules enforced server-side: erledigt requires evidence, gate entries
 close only by owner, verworfen requires reason; agents have no
 delete tool, the human owner edits/deletes everything in the web UI
 (own projects only, audit-logged).
-Tests: `cd tests && python3 -m unittest discover -v` (106 tests).
+Tests: `cd tests && python3 -m unittest discover -v` (110 tests).
 
 Slice 15 (consent resubmit cookieless): the decide-session success
 response clears the consent cookie, so a resubmit arriving after it
@@ -171,6 +171,19 @@ selection form therefore carries a signed, request-bound repeat proof
 with the session CSRF it re-issues a fresh code for the same approved
 request inside the session window. No proof / wrong proof / expired
 session stays 401 (HTML for browsers).
+
+Slice 16 (consent form-action + English UI): CSP form-action governs
+the redirect chain after a form submission, so the consent page
+policy must allow the client's validated callback origin or the
+browser silently blocks the approve/deny redirect (live bug
+2026-12-18 12:15 CET: approve POSTs arrived and were approved, no
+code was ever exchanged). The consent page therefore sends
+form-action 'self' + ailinux.me + login.ailinux.me + exactly that
+request's redirect_uri origin (no blanket https:); the Apache vhost
+must not intersect it with the global snippet CSP on /oauth/consent
+(separate TriForce PR). All user-visible login/consent/web-UI and
+browser error texts are English (Approve/Deny); sheet/priority/
+status values stay unchanged, only their display labels are English.
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

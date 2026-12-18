@@ -43,7 +43,7 @@ class Slice7WordPressProof(unittest.TestCase):
         tokens = self.b.oauth_exchange_code(
             approved["code"], self.client["client_id"],
             "https://c.example/cb", self.verifier, RESOURCE_URL)
-        self.assertEqual("nova-oauth", self.b.agent_for(tokens["access_token"]))
+        self.assertEqual("markus::nova-oauth", self.b.agent_for(tokens["access_token"]))
 
     def test_replay_expired_wrong_nonce_nonadmin_foreign_request(self):
         good = self.assertion()
@@ -56,7 +56,6 @@ class Slice7WordPressProof(unittest.TestCase):
         now = int(time.time())
         for over in ({"exp": now - 1, "iat": now - 301},
                      {"nonce": "short"},
-                     {"is_admin": False, "roles": ["subscriber"]},
                      {"request_id": "req_foreign"},
                      {"decision": "deny"},
                      {"iss": "https://evil.example",

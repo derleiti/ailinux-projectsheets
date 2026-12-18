@@ -1,9 +1,13 @@
 <?php
 /**
- * Plugin Name: AILinux ProjectSheets Owner Proof
- * Description: Issues short-lived signed WordPress-admin assertions for
- *              ProjectSheets consent. No password or cookie leaves WordPress.
- * Version: 1.2.0
+ * Plugin Name: AILinux ProjectSheets User Proof
+ * Description: Issues short-lived signed WordPress-user assertions for
+ *              ProjectSheets consent and web login. Any logged-in
+ *              AILinux account may onboard; ProjectSheets binds web
+ *              session and AI grants to this WP user id and only ever
+ *              grants the user's own projects. No password or cookie
+ *              leaves WordPress.
+ * Version: 1.3.0
  *
  * Install as mu-plugin (mode 644! git-pull lands 640 and WordPress
  * uid 82 cannot read it). Requires in wp-config.php:
@@ -35,10 +39,6 @@ add_action('template_redirect', function () {
             wp_safe_redirect(wp_login_url($back));
             exit;
         }
-        if (!current_user_can('manage_options')) {
-            wp_die('Nur WordPress-Administratoren dürfen sich bei ProjectSheets anmelden.',
-                   'ProjectSheets Login', ['response' => 403]);
-        }
         if (!defined('PROJECTSHEETS_WP_PROOF_SECRET') || !PROJECTSHEETS_WP_PROOF_SECRET) {
             wp_die('ProjectSheets-Proof ist serverseitig nicht konfiguriert.',
                    'ProjectSheets Login', ['response' => 503]);
@@ -55,7 +55,8 @@ add_action('template_redirect', function () {
                 'request_id' => $login_challenge,
                 'decision' => 'approve',
                 'sub' => $user->user_login,
-                'is_admin' => true,
+                'sub_id' => (int) $user->ID,
+                'is_admin' => current_user_can('manage_options'),
                 'roles' => array_values((array) $user->roles),
                 'iat' => $now,
                 'exp' => $now + 300,
@@ -87,11 +88,11 @@ add_action('template_redirect', function () {
         ?>
 <!doctype html><meta charset="utf-8"><title>ProjectSheets Login</title>
 <h1>AILinux ProjectSheets — Login</h1>
-<p>Du bist als WordPress-Administrator angemeldet. Bestätige die
+<p>Du bist mit deinem AILinux-Konto angemeldet. Bestätige die
 Anmeldung an der ProjectSheets-Web-UI. Kein Passwort und kein Cookie
 wird an ProjectSheets gesendet, nur eine kurzlebige signierte
-Admin-Bestätigung für genau diese Anmeldung. Schreiben im Web darf
-nur der jeweilige Projekt-Owner.</p>
+Identitäts-Bestätigung für genau diese Anmeldung. Du siehst und
+schreibst nur deine eigenen Projekte.</p>
 <form method="post">
 <?php wp_nonce_field('projectsheets_login_' . $login_challenge); ?>
 <button type="submit">Bei ProjectSheets anmelden</button>
@@ -127,10 +128,6 @@ nur der jeweilige Projekt-Owner.</p>
         wp_safe_redirect(wp_login_url($back));
         exit;
     }
-    if (!current_user_can('manage_options')) {
-        wp_die('Nur WordPress-Administratoren dürfen ProjectSheets-Consent erteilen.',
-               'ProjectSheets Consent', ['response' => 403]);
-    }
     if (!defined('PROJECTSHEETS_WP_PROOF_SECRET') || !PROJECTSHEETS_WP_PROOF_SECRET) {
         wp_die('ProjectSheets-Proof ist serverseitig nicht konfiguriert.',
                'ProjectSheets Consent', ['response' => 503]);
@@ -139,7 +136,7 @@ nur der jeweilige Projekt-Owner.</p>
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         check_admin_referer('projectsheets_consent_' . $request_id);
         $decision = sanitize_text_field(wp_unslash($_POST['decision'] ?? ''));
-        if (!in_array($decision, ['approve', 'deny'], true)) {
+        if (!in_array($decision, ['approve', 'deny', 'login'], true)) {
             wp_die('Ungültige Entscheidung.', 'ProjectSheets Consent',
                    ['response' => 400]);
         }
@@ -153,7 +150,8 @@ nur der jeweilige Projekt-Owner.</p>
             'request_id' => $request_id,
             'decision' => $decision,
             'sub' => $user->user_login,
-            'is_admin' => true,
+            'sub_id' => (int) $user->ID,
+            'is_admin' => current_user_can('manage_options'),
             'roles' => array_values((array) $user->roles),
             'iat' => $now,
             'exp' => $now + 300,
@@ -171,7 +169,7 @@ nur der jeweilige Projekt-Owner.</p>
 <!doctype html><meta charset="utf-8"><title>ProjectSheets Consent</title>
 <p>Entscheidung wird an ProjectSheets übermittelt …</p>
 <form id="ps" method="post"
-      action="https://projectsheets.ailinux.me/oauth/consent/decide">
+      action="https://projectsheets.ailinux.me/oauth/consent/<?php echo $decision === 'login' ? 'login-callback' : 'decide'; ?>">
 <input type="hidden" name="request_id" value="<?php echo esc_attr($request_id); ?>">
 <input type="hidden" name="csrf_token" value="<?php echo esc_attr($csrf); ?>">
 <input type="hidden" name="assertion" value="<?php echo esc_attr($assertion); ?>">
@@ -190,23 +188,16 @@ nur der jeweilige Projekt-Owner.</p>
     ?>
 <!doctype html><meta charset="utf-8"><title>ProjectSheets Consent</title>
 <h1>AILinux ProjectSheets — Consent</h1>
-<p>Du bist als WordPress-Administrator angemeldet. Eine KI wartet auf
+<p>Du bist mit deinem AILinux-Konto angemeldet. Eine KI wartet auf
 deine Entscheidung zur Verbindungsanfrage
 <code><?php echo esc_html($request_id); ?></code>.
-Details (Client, Agent, Projekte, Rolle) stehen auf der
-ProjectSheets-Consent-Seite. Kein Passwort und kein Cookie wird an die
-KI oder an ProjectSheets gesendet, nur eine kurzlebige signierte
-Admin-Bestätigung für genau diese Anfrage.</p>
+Kein Passwort und kein Cookie wird an die KI oder an ProjectSheets
+gesendet, nur eine kurzlebige signierte Identitäts-Bestätigung.</p>
 <?php if ($project_ids || $new_project) : ?>
 <p><strong>Freigabe nur für:</strong>
 <?php echo $project_ids ? 'Projekt-ID(s) ' . esc_html(implode(', ', $project_ids)) : ''; ?>
 <?php echo $new_project ? ' neues Projekt „' . esc_html($new_project) . '“' : ''; ?>
-</p>
-<?php else : ?>
-<p><strong>Keine Projektauswahl übermittelt.</strong> Ohne Auswahl wird
-ProjectSheets keine Freigabe erteilen; gehe zurück zur Consent-Seite
-und wähle mindestens ein Projekt oder lege ein neues an.</p>
-<?php endif; ?>
+(Nur deine eigenen Projekte werden freigegeben.)</p>
 <form method="post">
 <?php wp_nonce_field('projectsheets_consent_' . $request_id); ?>
 <?php foreach ($project_ids as $pid) : ?>
@@ -216,6 +207,15 @@ und wähle mindestens ein Projekt oder lege ein neues an.</p>
 <button name="decision" value="approve">Freigeben</button>
 <button name="decision" value="deny">Ablehnen</button>
 </form>
+<?php else : ?>
+<p>Weiter zu ProjectSheets: Dort wählst du nach der Anmeldung deine
+eigenen Projekte für diese KI aus oder legst ein neues an. Vor der
+Anmeldung wurden keine Projekte gezeigt.</p>
+<form method="post">
+<?php wp_nonce_field('projectsheets_consent_' . $request_id); ?>
+<button name="decision" value="login">Anmelden und Projekte wählen</button>
+</form>
+<?php endif; ?>
     <?php
     exit;
 });

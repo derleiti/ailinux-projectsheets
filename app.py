@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AILinux ProjectSheets Slice 11. Stdlib only.
+"""AILinux ProjectSheets Slice 13. Stdlib only.
 
 Persistent SQLite DB, sheet entries CRUD with status/priority/gate/evidence,
 atomic single active claim per entry, heartbeat expiry, append-only audit,
@@ -10,8 +10,10 @@ depth max 3), rule-based auto-reprompt delivery of approved followups
 only (off by default per project, owner kill-switch, cooldown, dedup,
 auto_reprompt budget for author and target, delivery as board entry plus
 chat system message), per-agent budget/rate-limit ledger, web UI with
-WordPress-admin-proof owner login (server-side hashed sessions, CSRF on
-every write form; only the project owner writes via web),
+AILinux-account login (WordPress proof for any logged-in WP user,
+server-side hashed sessions, CSRF on every write form; only the
+project owner sees/writes own projects via web, incl. edit/delete of
+projects, entries, chat, followups, grants and auto-reprompt),
 MCP-style tools over HTTP POST, OAuth live preparation (discovery, DCR,
 PKCE, human consent page stub, WordPress-admin-proof verifier interface,
 rotating hashed refresh tokens with reuse detection, signed WordPress
@@ -37,7 +39,7 @@ OAUTH_SCOPE = "projectsheets"
 # to the canonical value; unknown scopes are rejected.
 OAUTH_SCOPES_SUPPORTED = [OAUTH_SCOPE, "mcp"]
 MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
-MCP_SERVER_INFO = {"name": "ailinux-projectsheets", "version": "0.8.0"}
+MCP_SERVER_INFO = {"name": "ailinux-projectsheets", "version": "0.13.0"}
 MCP_INSTRUCTIONS = (
     "AILinux ProjectSheets: shared project board for humans and AIs. "
     "Start with board_whoami, then board_project_brief for your project, "
@@ -114,10 +116,13 @@ def mock_wordpress_admin_proof_verifier(expected_user="markus"):
     def verify(proof):
         if isinstance(proof,dict) and proof.get("mock") is True \
                 and proof.get("wordpress_user")==expected_user:
-            return {"human":expected_user,"is_admin":True,"source":"mock"}
+            return {"human":expected_user,"is_admin":True,"sub_id":1,
+                    "source":"mock"}
         return None
     return verify
 
+class UnauthorizedError(PermissionError):
+    """No web session: HTTP layer maps this to 401 (not 403)."""
 class BudgetExceeded(PermissionError):
     """Budget or rate limit hit; HTTP layer maps this to 429."""
     def __init__(self, message, retry_after=60):
@@ -176,8 +181,6 @@ class Board:
         CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY, project_id INT, author TEXT,
           body TEXT, entry_refs TEXT DEFAULT '[]', kind TEXT DEFAULT 'message', created_at REAL);
         CREATE INDEX IF NOT EXISTS chat_project_id ON chat_messages(project_id,id);
-        CREATE TRIGGER IF NOT EXISTS chat_no_update BEFORE UPDATE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
-        CREATE TRIGGER IF NOT EXISTS chat_no_delete BEFORE DELETE ON chat_messages BEGIN SELECT RAISE(ABORT,'chat history append-only'); END;
         CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY, project_id INT, author TEXT,
           target TEXT, title TEXT DEFAULT '', prompt TEXT, reason TEXT DEFAULT '',
           budget_class TEXT DEFAULT 'followup', status TEXT DEFAULT 'entwurf',
@@ -216,6 +219,9 @@ class Board:
         CREATE TABLE IF NOT EXISTS web_sessions(session_hash TEXT PRIMARY KEY,
           user_login TEXT, created_at REAL, expires_at REAL, revoked INT DEFAULT 0);
         CREATE INDEX IF NOT EXISTS web_session_user ON web_sessions(user_login,revoked);
+        CREATE TABLE IF NOT EXISTS consent_sessions(session_hash TEXT PRIMARY KEY,
+          request_id TEXT, user_login TEXT, wp_user_id INT,
+          created_at REAL, expires_at REAL, used INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS scheduler_state(id INTEGER PRIMARY KEY CHECK(id=1),
           last_tick_at REAL, next_retry_after REAL, ticks INT DEFAULT 0);
         INSERT OR IGNORE INTO scheduler_state VALUES(1,NULL,NULL,0);
@@ -225,6 +231,21 @@ class Board:
         INSERT OR IGNORE INTO meta VALUES('version',0);
         """)
         # Migrations for pre-Slice-6 databases.
+        # Slice 13 migrations: WP user id binding + chat edited_at;
+        # chat append-only triggers dropped (owner edit/delete via web,
+        # audit log remains append-only). Legacy rows keep NULL wp ids
+        # and are backfilled on first login/consent with a sub_id.
+        for table,col,ddl in (("projects","owner_wp_id","INT"),
+                              ("web_sessions","wp_user_id","INT"),
+                              ("grants","owner_wp_id","INT"),
+                              ("oauth_codes","human_login","TEXT DEFAULT ''"),
+                              ("oauth_codes","human_wp_id","INT"),
+                              ("chat_messages","edited_at","REAL")):
+            cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self.db.execute("DROP TRIGGER IF EXISTS chat_no_update")
+        self.db.execute("DROP TRIGGER IF EXISTS chat_no_delete")
         cols={r[1] for r in self.db.execute("PRAGMA table_info(oauth_tokens)")}
         for col,ddl in (("expires_at","REAL"),("family_id","TEXT DEFAULT ''"),
                         ("revoked_reason","TEXT DEFAULT ''")):
@@ -325,19 +346,19 @@ class Board:
                           "used_last_minute":last_minute,"per_minute":per_minute}
         exempt=pid is not None and self.role(target,pid)=="owner"
         return {"agent":target,"owner_exempt":exempt,"classes":classes}
-    def create_project(self, slug, name, goal, owner):
+    def create_project(self, slug, name, goal, owner, owner_wp_id=None):
         with self.lock:
-            cur = self.db.execute("INSERT INTO projects(slug,name,goal,owner,created_at) VALUES(?,?,?,?,?)",
-                                  (slug,name,goal,owner,time.time()))
+            cur = self.db.execute("INSERT INTO projects(slug,name,goal,owner,created_at,owner_wp_id) VALUES(?,?,?,?,?,?)",
+                                  (slug,name,goal,owner,time.time(),owner_wp_id))
             pid = cur.lastrowid
             for s in STANDARD_SHEETS:
                 self.db.execute("INSERT INTO sheets VALUES(?,?)",(pid,s))
-            self.db.execute("INSERT INTO grants VALUES(?,?,?)",(owner,pid,"owner"))
+            self.db.execute("INSERT INTO grants(agent,project_id,role,owner_wp_id) VALUES(?,?,?,?)",(owner,pid,"owner",owner_wp_id))
             self._audit(owner,"project_create",pid,detail=slug); self._bump(); self.db.commit()
             return pid
     def grant(self, agent, pid, role="agent"):
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)",(agent,pid,role))
+            self.db.execute("INSERT INTO grants(agent,project_id,role) VALUES(?,?,?) ON CONFLICT(agent,project_id) DO UPDATE SET role=excluded.role",(agent,pid,role))
             token = secrets.token_urlsafe(24)
             self.db.execute("INSERT INTO tokens VALUES(?,?)",(token,agent))
             self._audit(agent,"grant",pid,detail=role); self.db.commit(); return token
@@ -440,9 +461,10 @@ class Board:
         return d
     def update_entry(self, agent, eid, fields, version):
         e=self._entry(eid); self._require_ack(agent,e["project_id"])
-        allowed={"title","body","priority","gate"}
+        allowed={"title","body","priority","gate","sheet","evidence"}
         fields={k:v for k,v in fields.items() if k in allowed}
         if "priority" in fields and fields["priority"] not in PRIORITIES: raise ValueError("unknown priority")
+        if "sheet" in fields and fields["sheet"] not in STANDARD_SHEETS: raise ValueError("unknown sheet")
         self._check_secret(*[str(v) for v in fields.values()])
         self._budget_check(agent,e["project_id"],"write")
         with self.lock:
@@ -1314,21 +1336,22 @@ class Board:
         if not req: raise KeyError("authorization request not found")
         client=self.db.execute("SELECT client_name FROM oauth_clients WHERE client_id=?",
                                (req["client_id"],)).fetchone()
-        projects=[]
-        for pid in json.loads(req["project_ids"]):
-            row=self.db.execute("SELECT id,slug,name FROM projects WHERE id=?",(pid,)).fetchone()
-            if row: projects.append(dict(row))
-        available=[dict(r) for r in self.db.execute(
-            "SELECT id,slug,name FROM projects ORDER BY id")]
+        # Slice 13: identity is unknown before AILinux login, so the
+        # consent surface must not list project names/slugs (that leaked
+        # every project to whoever held a consent link). Only the
+        # pre-bound ids are shown; ownership of a selection is verified
+        # server-side after login in oauth_approve.
+        preselected=[pid for pid in json.loads(req["project_ids"])]
         return {"request_id":request_id,"status":req["status"],
-                "available_projects":available,
+                "available_projects":[],
+                "preselected_project_ids":preselected,
                 "client":client[0] if client else req["client_id"],
                 "redirect_uri":req["redirect_uri"],
-                "agent":req["agent"],"projects":projects,"role":req["role"],
+                "agent":req["agent"],"projects":[],"role":req["role"],
                 "scope":req["scope"],"resource":req["resource"],
                 "expires_at":req["expires_at"],
                 "expired":time.time()>req["expires_at"],
-                "proof_required":"wordpress_admin",
+                "proof_required":"wordpress_user",
                 "proof_configured":bool(self.wordpress_proof_secret or self.wordpress_proof_verifier),
                 "password_form":False}
     def _verify_wordpress_assertion(self, request_id, proof, approved,
@@ -1338,10 +1361,10 @@ class Board:
         Proof contents are never logged or stored (nonce only as hash)."""
         if not self.wordpress_proof_secret:
             raise PermissionError(
-                "wordpress admin proof verifier not configured (live gate)")
+                "wordpress proof verifier not configured (live gate)")
         assertion = proof.get("assertion") if isinstance(proof, dict) else proof
         if not isinstance(assertion, str) or assertion.count(".") != 1:
-            raise PermissionError("wordpress admin proof rejected")
+            raise PermissionError("wordpress proof rejected")
         body, sig = assertion.split(".")
         expected = hmac.new(self.wordpress_proof_secret.encode(),
                             body.encode(), hashlib.sha256).digest()
@@ -1349,9 +1372,9 @@ class Board:
             given = _b64url_decode(sig)
             payload = json.loads(_b64url_decode(body))
         except Exception:
-            raise PermissionError("wordpress admin proof rejected")
+            raise PermissionError("wordpress proof rejected")
         if not hmac.compare_digest(expected, given) or not isinstance(payload, dict):
-            raise PermissionError("wordpress admin proof rejected")
+            raise PermissionError("wordpress proof rejected")
         now = time.time()
         roles = payload.get("roles") or []
         checks = [
@@ -1360,18 +1383,18 @@ class Board:
             payload.get("aud") == BASE_URL,
             payload.get("purpose") == purpose,
             payload.get("request_id") == request_id,
-            payload.get("decision") == ("approve" if approved else "deny"),
-            payload.get("is_admin") is True or "administrator" in roles,
+            payload.get("decision") == ("login" if approved is None
+                                       else "approve" if approved else "deny"),
             bool(str(payload.get("sub") or "").strip()),
             isinstance(payload.get("nonce"), str) and len(payload["nonce"]) >= 16,
             isinstance(payload.get("iat"), (int, float)),
             isinstance(payload.get("exp"), (int, float)),
         ]
         if not all(checks):
-            raise PermissionError("wordpress admin proof rejected")
+            raise PermissionError("wordpress proof rejected")
         if payload["iat"] > now + 60 or payload["exp"] <= now \
                 or payload["exp"] - payload["iat"] > WP_PROOF_MAX_TTL:
-            raise PermissionError("wordpress admin proof expired")
+            raise PermissionError("wordpress proof expired")
         nonce_hash = hashlib.sha256(payload["nonce"].encode()).hexdigest()
         with self.lock:
             self.db.execute("DELETE FROM wp_proof_nonces WHERE expires_at<?", (now,))
@@ -1381,17 +1404,25 @@ class Board:
                     (nonce_hash, request_id, payload["exp"], now))
             except sqlite3.IntegrityError:
                 self.db.rollback()
-                raise PermissionError("wordpress admin proof nonce replayed")
+                raise PermissionError("wordpress proof nonce replayed")
             self.db.commit()
         selection_ids = payload.get("project_ids") or []
         if not isinstance(selection_ids, list) or any(
                 not isinstance(x, int) or isinstance(x, bool)
                 for x in selection_ids):
-            raise PermissionError("wordpress admin proof rejected")
+            raise PermissionError("wordpress proof rejected")
         new_name = payload.get("new_project_name") or ""
         if not isinstance(new_name, str) or len(new_name) > 120:
-            raise PermissionError("wordpress admin proof rejected")
-        return {"human": str(payload["sub"]).strip(), "is_admin": True,
+            raise PermissionError("wordpress proof rejected")
+        sub_id = payload.get("sub_id")
+        if sub_id is not None and (isinstance(sub_id, bool)
+                                   or not isinstance(sub_id, int)
+                                   or sub_id <= 0):
+            raise PermissionError("wordpress proof rejected")
+        return {"human": str(payload["sub"]).strip(),
+                "is_admin": payload.get("is_admin") is True
+                            or "administrator" in roles,
+                "sub_id": sub_id,
                 "source": "wordpress", "project_ids": selection_ids,
                 "new_project_name": new_name.strip()}
     def oauth_approve_with_proof(self, request_id, proof, approved=True,
@@ -1403,12 +1434,12 @@ class Board:
             result = self._verify_wordpress_assertion(request_id, proof, approved)
         elif self.wordpress_proof_verifier is not None:
             result = self.wordpress_proof_verifier(proof)
-            if not isinstance(result,dict) or result.get("is_admin") is not True \
+            if not isinstance(result,dict) \
                     or not str(result.get("human") or "").strip():
-                raise PermissionError("wordpress admin proof rejected")
+                raise PermissionError("wordpress proof rejected")
         else:
             raise PermissionError(
-                "wordpress admin proof verifier not configured (live gate)")
+                "wordpress proof verifier not configured (live gate)")
         human=str(result["human"]).strip()
         self._audit(human,"oauth_wordpress_proof_verified",
                     detail=f"request={request_id} source={result.get('source','verifier')}")
@@ -1421,7 +1452,9 @@ class Board:
             new_project_name = result.get("new_project_name")
         return self.oauth_approve(request_id,human,approved=approved,
                                   project_ids=project_ids,
-                                  new_project_name=new_project_name)
+                                  new_project_name=new_project_name,
+                                  human_wp_id=result.get("sub_id"),
+                                  is_admin=result.get("is_admin") is True)
     def consent_csrf_token(self, request_id):
         secret = self.wordpress_proof_secret or "projectsheets-local-dev"
         return hmac.new(secret.encode(), ("csrf:"+request_id).encode(),
@@ -1433,11 +1466,15 @@ class Board:
     def consent_login_portal_url(self, request_id, csrf_token,
                                  project_ids=None, new_project_name="",
                                  tab=None):
-        """Slice 12: carry the consent selection through login.ailinux.me.
+        """Slice 13 order: AILinux login FIRST, project selection after.
 
-        The portal authenticates/registers the AILinux account and syncs
-        the WordPress session, then redirects to the signed WP-admin
-        proof page. No password or AILinux token reaches ProjectSheets.
+        No project ids/names travel through the portal and none are
+        shown pre-login. The portal authenticates/registers the
+        AILinux account, WordPress returns a signed decision=login
+        assertion, ProjectSheets opens a short consent session and
+        only then shows the human their own projects to choose from.
+        project_ids/new_project_name args are accepted for call
+        compatibility and deliberately ignored pre-auth.
         """
         self.check_consent_csrf(request_id, csrf_token)
         d=self.oauth_consent_details(request_id)
@@ -1445,21 +1482,90 @@ class Board:
             raise PermissionError("consent request is not pending")
         if tab not in (None,"","login","register"):
             raise ValueError("invalid login portal tab")
-        selected=sorted({int(pid) for pid in (project_ids or [])})
-        available={pr["id"] for pr in d["available_projects"]}
-        if not set(selected) <= available:
-            raise ValueError("project selection contains unknown project")
-        new_name=(new_project_name or "").strip()
-        if new_name:
-            self._check_secret(new_name)
-            if len(new_name)>120: raise ValueError("new project name too long")
         params=[("projectsheets_consent",request_id),
                 ("projectsheets_csrf",csrf_token)]
-        params += [("projectsheets_projects",str(pid)) for pid in selected]
-        if new_name: params.append(("projectsheets_new_project",new_name))
         return login_portal_url(self, params, tab=tab or None)
+    def consent_login_complete(self, request_id, csrf_token, proof):
+        """Verify decision=login assertion, open consent session."""
+        self.check_consent_csrf(request_id, csrf_token)
+        req=self.db.execute(
+            "SELECT status,expires_at FROM oauth_requests WHERE request_id=?",
+            (request_id,)).fetchone()
+        if not req: raise KeyError("authorization request not found")
+        if req[0]!="pending_human_consent" or time.time()>req[1]:
+            raise PermissionError("consent request is not pending")
+        if self.wordpress_proof_secret:
+            result=self._verify_wordpress_assertion(
+                request_id, proof, None)
+        elif self.wordpress_proof_verifier is not None:
+            result=self.wordpress_proof_verifier(proof)
+            if not isinstance(result,dict) \
+                    or not str(result.get("human") or "").strip():
+                raise PermissionError("wordpress proof rejected")
+        else:
+            raise PermissionError(
+                "wordpress proof verifier not configured (live gate)")
+        human=str(result["human"]).strip(); wp_id=result.get("sub_id")
+        token=secrets.token_urlsafe(32); now=time.time()
+        with self.lock:
+            self.db.execute(
+                "DELETE FROM consent_sessions WHERE expires_at<?", (now,))
+            self.db.execute(
+                "INSERT INTO consent_sessions VALUES(?,?,?,?,?,?,0)",
+                (hashlib.sha256(token.encode()).hexdigest(), request_id,
+                 human, wp_id, now, now+600))
+            if wp_id:
+                self.db.execute(
+                    "UPDATE projects SET owner_wp_id=? WHERE owner=? "
+                    "AND owner_wp_id IS NULL", (wp_id, human))
+            self._audit(human,"oauth_consent_login",
+                        detail=f"request={request_id}")
+            self.db.commit()
+        return {"consent_token":token,"user":human,"wp_user_id":wp_id,
+                "expires_in":600}
+    def consent_session_info(self, request_id, token):
+        if not token: return None
+        row=self.db.execute(
+            "SELECT user_login,wp_user_id FROM consent_sessions "
+            "WHERE session_hash=? AND request_id=? AND used=0 "
+            "AND expires_at>?",
+            (hashlib.sha256(str(token).encode()).hexdigest(), request_id,
+             time.time())).fetchone()
+        return {"user":row[0],"wp_user_id":row[1]} if row else None
+    def consent_session_csrf(self, token):
+        secret=self.wordpress_proof_secret or "projectsheets-local"
+        return hmac.new(secret.encode(),
+                        ("consent-session-csrf:"+str(token)).encode(),
+                        hashlib.sha256).hexdigest()
+    def consent_decide_session(self, request_id, token, csrf_token,
+                               approved=True, project_ids=None,
+                               new_project_name=None):
+        info=self.consent_session_info(request_id, token)
+        if not info:
+            raise UnauthorizedError("consent login required")
+        if not csrf_token or not secrets.compare_digest(
+                self.consent_session_csrf(token), str(csrf_token)):
+            raise PermissionError("consent CSRF token missing or invalid")
+        result=self.oauth_approve(
+            request_id, info["user"], approved=approved,
+            project_ids=project_ids, new_project_name=new_project_name,
+            human_wp_id=info["wp_user_id"])
+        with self.lock:
+            self.db.execute(
+                "UPDATE consent_sessions SET used=1 WHERE session_hash=?",
+                (hashlib.sha256(str(token).encode()).hexdigest(),))
+            self.db.commit()
+        return result
+    def _owns_project(self, human, pid, human_wp_id=None):
+        row=self.db.execute(
+            "SELECT owner,owner_wp_id FROM projects WHERE id=?",
+            (pid,)).fetchone()
+        if not row: return False
+        if row[0]==human and self.role(human,pid)=="owner": return True
+        return bool(human_wp_id and row[1]==human_wp_id)
     def oauth_approve(self, request_id, human, approved=True,
-                      project_ids=None, new_project_name=None):
+                      project_ids=None, new_project_name=None,
+                      human_wp_id=None, is_admin=False):
         """Human side only: call after AILinux login + explicit consent.
         Grants are created only here, for exactly the projects the human
         selected in consent (existing ids and/or one new project)."""
@@ -1482,6 +1588,15 @@ class Board:
             for pid in selected:
                 if not self.db.execute("SELECT 1 FROM projects WHERE id=?",(pid,)).fetchone():
                     raise ValueError(f"project {pid} not found")
+                # Slice 13 multi-user: consent grants only the human's
+                # OWN projects. Admin status grants no exception.
+                if not self._owns_project(human,pid,human_wp_id):
+                    raise PermissionError(
+                        "consent selection contains a project you do not own")
+            if human_wp_id:
+                self.db.execute(
+                    "UPDATE projects SET owner_wp_id=? WHERE owner=? "
+                    "AND owner_wp_id IS NULL",(human_wp_id,human))
             new_name=(new_project_name or "").strip()
             if new_name:
                 self._check_secret(new_name)
@@ -1498,26 +1613,36 @@ class Board:
                 while self.db.execute("SELECT 1 FROM projects WHERE slug=?",(slug,)).fetchone():
                     slug=f"{base}-{n}"; n+=1
                 cur=self.db.execute(
-                    "INSERT INTO projects(slug,name,goal,owner,created_at) VALUES(?,?,?,?,?)",
-                    (slug,new_name,"",human,time.time()))
+                    "INSERT INTO projects(slug,name,goal,owner,created_at,owner_wp_id) VALUES(?,?,?,?,?,?)",
+                    (slug,new_name,"",human,time.time(),human_wp_id))
                 new_pid=cur.lastrowid
                 for sheet in STANDARD_SHEETS:
                     self.db.execute("INSERT INTO sheets VALUES(?,?)",(new_pid,sheet))
-                self.db.execute("INSERT INTO grants VALUES(?,?,?)",(human,new_pid,"owner"))
+                self.db.execute("INSERT INTO grants(agent,project_id,role,owner_wp_id) VALUES(?,?,?,?)",(human,new_pid,"owner",human_wp_id))
                 self._audit(human,"project_create",new_pid,detail=slug+" (consent)")
                 selected.append(new_pid)
+            # Slice 13: agent identity is namespaced per owner, so the
+            # same client onboarded by two humans can never merge
+            # grants. Existing tokens/grants keep their old identity
+            # until reconnect.
+            agent=req["agent"]
+            if not agent.startswith(human+"::"):
+                agent=f"{human}::{agent}"
             code=secrets.token_urlsafe(32)
             self.db.execute("UPDATE oauth_requests SET status='approved',project_ids=? WHERE request_id=?",
                             (json.dumps(selected),request_id))
-            self.db.execute("INSERT INTO oauth_codes VALUES(?,?,?,?,?,?,?,?,?,?,0)",
+            self.db.execute("INSERT INTO oauth_codes(code_hash,request_id,client_id,"
+                            "redirect_uri,resource,agent,project_ids,role,scope,"
+                            "expires_at,used,human_login,human_wp_id) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)",
                 (hashlib.sha256(code.encode()).hexdigest(),request_id,req["client_id"],
-                 req["redirect_uri"],req["resource"],req["agent"],json.dumps(selected),
-                 req["role"],req["scope"],time.time()+300))
+                 req["redirect_uri"],req["resource"],agent,json.dumps(selected),
+                 req["role"],req["scope"],time.time()+300,human,human_wp_id))
             self._audit(human,"oauth_consent_approved",
-                        detail=f"agent={req['agent']} projects={selected} role={req['role']}")
+                        detail=f"agent={agent} projects={selected} role={req['role']}")
             self._bump(); self.db.commit()
         return {"status":"approved","code":code,"redirect_uri":req["redirect_uri"],
-                "state":req["state"],"project_ids":selected}
+                "state":req["state"],"project_ids":selected,"agent":agent}
     def oauth_exchange_code(self, code, client_id, redirect_uri, code_verifier, resource):
         row=self.db.execute("SELECT * FROM oauth_codes WHERE code_hash=?",
                             (hashlib.sha256((code or "").encode()).hexdigest(),)).fetchone()
@@ -1535,22 +1660,38 @@ class Board:
             self.db.execute("UPDATE oauth_codes SET used=1 WHERE code_hash=?",(row["code_hash"],))
             result=self._oauth_issue_tokens_locked(
                 row["agent"],client_id,row["scope"],resource,
-                json.loads(row["project_ids"]),row["role"])
+                json.loads(row["project_ids"]),row["role"],
+                owner_wp_id=row["human_wp_id"])
             self._audit(row["agent"],"oauth_token_issued",
                         detail=f"projects={row['project_ids']} role={row['role']}")
             self.db.commit()
         return result
     def _oauth_issue_tokens_locked(self, agent, client_id, scope, resource,
-                                   project_ids, role, family_id=None, now=None):
+                                   project_ids, role, family_id=None, now=None,
+                                   enforce_grants=False, owner_wp_id=None):
         """Caller holds lock and commits. Plain tokens returned once;
         only SHA-256 hashes are stored."""
         now=time.time() if now is None else now
         family_id=family_id or ("fam_"+secrets.token_urlsafe(18))
         access="psat_"+secrets.token_urlsafe(32)
         refresh="psrt_"+secrets.token_urlsafe(32)
+        # Deleted projects never come back via token issuance; on
+        # refresh, revoked grants stay revoked (intersection with
+        # current grants), so web grant-revoke actually sticks.
+        project_ids=[pid for pid in project_ids
+                     if self.db.execute(
+                         "SELECT 1 FROM projects WHERE id=?",(pid,)).fetchone()
+                     and (not enforce_grants
+                          or self.role(agent,pid) is not None)]
+        if not project_ids:
+            raise PermissionError("no granted projects left for this token")
         for pid in project_ids:
-            self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)",
-                            (agent,pid,role))
+            self.db.execute(
+                "INSERT INTO grants(agent,project_id,role,owner_wp_id) "
+                "VALUES(?,?,?,?) ON CONFLICT(agent,project_id) DO UPDATE "
+                "SET role=excluded.role, owner_wp_id=COALESCE("
+                "excluded.owner_wp_id,grants.owner_wp_id)",
+                (agent,pid,role,owner_wp_id))
         self.db.execute(
             "INSERT INTO oauth_tokens(token_hash,agent,client_id,scope,resource,"
             "created_at,revoked,expires_at,family_id,revoked_reason) "
@@ -1600,7 +1741,7 @@ class Board:
             result=self._oauth_issue_tokens_locked(
                 row["agent"],row["client_id"],row["scope"],row["resource"],
                 json.loads(row["project_ids"]),row["role"],
-                family_id=row["family_id"],now=now)
+                family_id=row["family_id"],now=now,enforce_grants=True)
             new_hash=hashlib.sha256(result["refresh_token"].encode()).hexdigest()
             self.db.execute(
                 "UPDATE oauth_refresh_tokens SET revoked=1,revoked_reason='rotated',"
@@ -1647,7 +1788,7 @@ class Board:
     def web_login_start(self):
         if not self._proof_configured():
             raise PermissionError(
-                "wordpress admin proof verifier not configured (live gate)")
+                "wordpress proof verifier not configured (live gate)")
         challenge = secrets.token_urlsafe(32)
         now = time.time()
         with self.lock:
@@ -1678,12 +1819,11 @@ class Board:
         elif self.wordpress_proof_verifier is not None:
             result = self.wordpress_proof_verifier(proof)
             if not isinstance(result, dict) \
-                    or result.get("is_admin") is not True \
                     or not str(result.get("human") or "").strip():
-                raise PermissionError("wordpress admin proof rejected")
+                raise PermissionError("wordpress proof rejected")
         else:
             raise PermissionError(
-                "wordpress admin proof verifier not configured (live gate)")
+                "wordpress proof verifier not configured (live gate)")
         user = str(result["human"]).strip()
         token = "psweb_" + secrets.token_urlsafe(32)
         now = time.time()
@@ -1696,15 +1836,37 @@ class Board:
                 raise PermissionError("web login challenge already used")
             self.db.execute(
                 "DELETE FROM web_sessions WHERE expires_at<?", (now,))
+            wp_id = result.get("sub_id")
             self.db.execute(
-                "INSERT INTO web_sessions VALUES(?,?,?,?,0)",
+                "INSERT INTO web_sessions(session_hash,user_login,created_at,"
+                "expires_at,revoked,wp_user_id) VALUES(?,?,?,?,0,?)",
                 (hashlib.sha256(token.encode()).hexdigest(), user,
-                 now, now+WEB_SESSION_TTL))
+                 now, now+WEB_SESSION_TTL, wp_id))
+            if wp_id:
+                # Same WP account steers web UI and AI grants: bind
+                # legacy own projects/grants to this WP user id.
+                self.db.execute(
+                    "UPDATE projects SET owner_wp_id=? WHERE owner=? "
+                    "AND owner_wp_id IS NULL", (wp_id, user))
+                self.db.execute(
+                    "UPDATE grants SET owner_wp_id=? WHERE agent=? "
+                    "AND role='owner' AND owner_wp_id IS NULL", (wp_id, user))
             self._audit(user, "web_login",
                         detail=f"source={result.get('source','verifier')}")
             self.db.commit()
         return {"session_token": token, "user": user,
+                "wp_user_id": result.get("sub_id"),
+                "is_admin": result.get("is_admin") is True,
                 "expires_in": WEB_SESSION_TTL}
+    def web_session_info(self, token):
+        if not token:
+            return None
+        row = self.db.execute(
+            "SELECT user_login,wp_user_id FROM web_sessions "
+            "WHERE session_hash=? AND revoked=0 AND expires_at>?",
+            (hashlib.sha256(str(token).encode()).hexdigest(),
+             time.time())).fetchone()
+        return {"user": row[0], "wp_user_id": row[1]} if row else None
     def web_session_user(self, token):
         if not token:
             return None
@@ -1734,19 +1896,26 @@ class Board:
         if not session_token or not token or not secrets.compare_digest(
                 self.web_csrf_token(session_token), str(token)):
             raise PermissionError("web CSRF token missing or invalid")
-    def owner_projects(self, user):
+    def owner_projects(self, user, wp_id=None):
+        if not user:
+            return []
         return [dict(r) for r in self.db.execute(
-            "SELECT p.* FROM projects p JOIN grants g ON g.project_id=p.id "
-            "WHERE p.owner=? AND g.agent=? AND g.role='owner' ORDER BY p.id",
-            (user, user))]
-    def _require_owner(self, user, pid):
+            "SELECT DISTINCT p.* FROM projects p "
+            "LEFT JOIN grants g ON g.project_id=p.id AND g.agent=? "
+            "AND g.role='owner' "
+            "WHERE (p.owner=? AND g.agent IS NOT NULL) "
+            "OR (? IS NOT NULL AND p.owner_wp_id=?) ORDER BY p.id",
+            (user, user, wp_id, wp_id))]
+    def _require_owner(self, user, pid, wp_id=None):
         row = self.db.execute(
-            "SELECT owner FROM projects WHERE id=?", (pid,)).fetchone()
+            "SELECT owner,owner_wp_id FROM projects WHERE id=?",
+            (pid,)).fetchone()
         if not row:
             raise KeyError(f"project {pid} not found")
-        if row[0] != user or self.role(user, pid) != "owner":
+        if not self._owns_project(user, pid, wp_id):
             raise PermissionError("web writes are owner-only")
-    def web_create_project(self, user, name, goal=""):
+        return row
+    def web_create_project(self, user, name, goal="", wp_id=None):
         name = str(name or "").strip(); goal = str(goal or "").strip()
         if not name or len(name) > 120:
             raise ValueError("project name required (max 120 chars)")
@@ -1758,40 +1927,248 @@ class Board:
         while self.db.execute("SELECT 1 FROM projects WHERE slug=?",
                               (slug,)).fetchone():
             slug = f"{base}-{n}"; n += 1
-        return self.create_project(slug, name, goal, user)
+        return self.create_project(slug, name, goal, user,
+                                   owner_wp_id=wp_id)
+    def web_update_project(self, user, pid, name, goal="", wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        name = str(name or "").strip(); goal = str(goal or "").strip()
+        if not name or len(name) > 120:
+            raise ValueError("project name required (max 120 chars)")
+        if len(goal) > 2000:
+            raise ValueError("project goal too long (max 2000 chars)")
+        self._check_secret(name, goal)
+        with self.lock:
+            self.db.execute("UPDATE projects SET name=?,goal=? WHERE id=?",
+                            (name, goal, pid))
+            self._audit(user, "project_update", pid, detail=name)
+            self._bump(); self.db.commit()
+        return dict(self.db.execute(
+            "SELECT * FROM projects WHERE id=?", (pid,)).fetchone())
+    def web_delete_project(self, user, pid, confirm_name, wp_id=None):
+        row = self._require_owner(user, pid, wp_id)
+        proj = self.db.execute("SELECT * FROM projects WHERE id=?",
+                               (pid,)).fetchone()
+        if str(confirm_name or "") != proj["name"]:
+            raise PermissionError(
+                "project delete requires typing the exact project name")
+        with self.lock:
+            self._audit(user, "project_delete", pid,
+                        detail=f"{proj['slug']} {proj['name']}")
+            eids = [r[0] for r in self.db.execute(
+                "SELECT id FROM entries WHERE project_id=?", (pid,))]
+            for eid in eids:
+                self.db.execute("DELETE FROM bids WHERE entry_id=?", (eid,))
+                self.db.execute("DELETE FROM claims WHERE entry_id=?", (eid,))
+            self.db.execute(
+                "DELETE FROM negotiations WHERE project_id=?", (pid,))
+            self.db.execute(
+                "DELETE FROM auto_deliveries WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM followups WHERE project_id=?", (pid,))
+            self.db.execute(
+                "DELETE FROM chat_messages WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM entries WHERE project_id=?", (pid,))
+            self.db.execute(
+                "DELETE FROM auto_reprompt_pauses WHERE project_id=?", (pid,))
+            self.db.execute(
+                "DELETE FROM auto_reprompt_settings WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM acks WHERE project_id=?", (pid,))
+            self.db.execute(
+                "DELETE FROM budget_ledger WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM grants WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM sheets WHERE project_id=?", (pid,))
+            self.db.execute("DELETE FROM projects WHERE id=?", (pid,))
+            self._bump(); self.db.commit()
+        return {"deleted_project": pid}
     def web_create_entry(self, user, pid, sheet, title, body="",
-                         priority="normal", gate=""):
-        self._require_owner(user, pid)
+                         priority="normal", gate="", wp_id=None):
+        self._require_owner(user, pid, wp_id)
         title = str(title or "").strip()
         if not title or len(title) > 300:
             raise ValueError("entry title required (max 300 chars)")
         return self.create_entry(user, pid, sheet, title, str(body or ""),
                                  priority, str(gate or "").strip())
     def web_update_entry(self, user, eid, fields, version, status=None,
-                         reason="", evidence=None):
+                         reason="", evidence=None, wp_id=None):
         entry = self._entry(eid)
-        self._require_owner(user, entry["project_id"])
-        fields = {k: (str(v).strip() if k in ("title", "gate") else v)
+        self._require_owner(user, entry["project_id"], wp_id)
+        fields = {k: (str(v).strip() if k in ("title", "gate", "sheet") else v)
                   for k, v in (fields or {}).items()
-                  if k in ("title", "body", "priority", "gate")}
+                  if k in ("title", "body", "priority", "gate", "sheet")}
         if "title" in fields and (not fields["title"]
                                   or len(fields["title"]) > 300):
             raise ValueError("entry title required (max 300 chars)")
+        if evidence is not None and str(evidence).strip() != entry["evidence"]:
+            # Web form carries the full evidence text: replace, so the
+            # owner can also correct/remove evidence in the browser.
+            fields["evidence"] = str(evidence).strip()
         changed = {k: v for k, v in fields.items() if entry[k] != v}
         result = None
         if changed:
             result = self.update_entry(user, eid, changed, version)
         elif entry["version"] != version:
             raise ValueError("version conflict: reload entry")
-        if evidence and str(evidence).strip():
-            result = self.add_evidence(user, eid, str(evidence).strip())
         if status and status != self._entry(eid)["status"]:
             result = self.set_status(user, eid, status,
                                      str(reason or "").strip())
         return result or self.get_entry(user, eid)
-    def web_chat_post(self, user, pid, body, entry_refs=None):
-        self._require_owner(user, pid)
+    def web_delete_entry(self, user, eid, confirm=False, wp_id=None):
+        entry = self._entry(eid)
+        pid = entry["project_id"]
+        # Gate entries: only the owner deletes/closes them (this whole
+        # web surface is owner-only; agents have no delete tool).
+        self._require_owner(user, pid, wp_id)
+        if confirm is not True:
+            raise PermissionError("entry delete requires confirmation")
+        with self.lock:
+            self._audit(user, "entry_delete", pid, eid,
+                        f"{entry['sheet']} {entry['title']}"
+                        f"{' gate='+entry['gate'] if entry['gate'] else ''}")
+            self.db.execute("DELETE FROM bids WHERE entry_id=?", (eid,))
+            self.db.execute("DELETE FROM claims WHERE entry_id=?", (eid,))
+            self.db.execute(
+                "DELETE FROM negotiations WHERE entry_id=?", (eid,))
+            self.db.execute(
+                "UPDATE followups SET entry_ref=NULL WHERE entry_ref=?",
+                (eid,))
+            self.db.execute(
+                "UPDATE auto_deliveries SET entry_id=NULL WHERE entry_id=?",
+                (eid,))
+            for m in self.db.execute(
+                    "SELECT id,entry_refs FROM chat_messages "
+                    "WHERE project_id=?", (pid,)).fetchall():
+                refs = [r for r in json.loads(m["entry_refs"] or "[]")
+                        if r != eid]
+                if refs != json.loads(m["entry_refs"] or "[]"):
+                    self.db.execute(
+                        "UPDATE chat_messages SET entry_refs=? WHERE id=?",
+                        (json.dumps(refs), m["id"]))
+            self.db.execute("DELETE FROM entries WHERE id=?", (eid,))
+            self._bump(); self.db.commit()
+        return {"deleted_entry": eid, "project_id": pid}
+    def web_chat_post(self, user, pid, body, entry_refs=None, wp_id=None):
+        self._require_owner(user, pid, wp_id)
         return self.chat_post(user, pid, body, entry_refs or [])
+    def _chat_message(self, mid):
+        row = self.db.execute(
+            "SELECT * FROM chat_messages WHERE id=?", (mid,)).fetchone()
+        if not row:
+            raise KeyError(f"chat message {mid} not found")
+        return row
+    def web_chat_update(self, user, mid, body, wp_id=None):
+        msg = self._chat_message(mid)
+        self._require_owner(user, msg["project_id"], wp_id)
+        body = str(body or "").strip()
+        if not body or len(body) > CHAT_MAX_LENGTH:
+            raise ValueError(
+                f"chat body required (max {CHAT_MAX_LENGTH} chars)")
+        self._check_secret(body)
+        with self.lock:
+            self.db.execute(
+                "UPDATE chat_messages SET body=?,edited_at=? WHERE id=?",
+                (body, time.time(), mid))
+            self._audit(user, "chat_update", msg["project_id"],
+                        detail=f"message={mid} {body[:160]}")
+            self._bump(); self.db.commit()
+        return self._chat_dict(self._chat_message(mid))
+    def web_chat_delete(self, user, mid, confirm=False, wp_id=None):
+        msg = self._chat_message(mid)
+        self._require_owner(user, msg["project_id"], wp_id)
+        if confirm is not True:
+            raise PermissionError("chat delete requires confirmation")
+        with self.lock:
+            self._audit(user, "chat_delete", msg["project_id"],
+                        detail=f"message={mid} author={msg['author']} "
+                               f"{msg['body'][:160]}")
+            self.db.execute(
+                "UPDATE auto_deliveries SET message_id=NULL "
+                "WHERE message_id=?", (mid,))
+            self.db.execute("DELETE FROM chat_messages WHERE id=?", (mid,))
+            self._bump(); self.db.commit()
+        return {"deleted_message": mid, "project_id": msg["project_id"]}
+    def web_followup_update(self, user, fid, fields, wp_id=None):
+        f = self._followup(fid); pid = f["project_id"]
+        self._require_owner(user, pid, wp_id)
+        fields = {k: str(v).strip() for k, v in (fields or {}).items()
+                  if k in ("title", "prompt", "reason", "target", "status")}
+        if "status" in fields and fields["status"] not in FOLLOWUP_STATUSES:
+            raise ValueError(f"unknown followup status {fields['status']}")
+        if "prompt" in fields and (not fields["prompt"]
+                                   or len(fields["prompt"]) > FOLLOWUP_MAX_LENGTH):
+            raise ValueError(
+                f"followup prompt required (max {FOLLOWUP_MAX_LENGTH} chars)")
+        if "reason" in fields and not fields["reason"]:
+            raise ValueError("followup reason required")
+        target = fields.get("target", f["target"])
+        if target != "team" and not self.can_read(target, pid):
+            raise ValueError(
+                f"target {target!r} has no grant in this project (or use 'team')")
+        self._check_secret(*fields.values())
+        prompt = fields.get("prompt", f["prompt"])
+        normalized = " ".join(prompt.strip().lower().split())
+        dedup = hashlib.sha256(
+            f"{target}\n{normalized}".encode()).hexdigest()
+        with self.lock:
+            try:
+                for k, v in fields.items():
+                    self.db.execute(
+                        f"UPDATE followups SET {k}=? WHERE id=?", (v, fid))
+                self.db.execute(
+                    "UPDATE followups SET dedup_hash=?,updated_at=? WHERE id=?",
+                    (dedup, time.time(), fid))
+            except sqlite3.IntegrityError:
+                self.db.rollback()
+                raise ValueError(
+                    "duplicate followup: identical active followup exists")
+            self._audit(user, "followup_update", pid, f["entry_ref"],
+                        f"followup={fid} fields={','.join(sorted(fields))}")
+            self._bump(); self.db.commit()
+        return self.followup_get(user, fid)
+    def web_followup_delete(self, user, fid, confirm=False, wp_id=None):
+        f = self._followup(fid); pid = f["project_id"]
+        self._require_owner(user, pid, wp_id)
+        if confirm is not True:
+            raise PermissionError("followup delete requires confirmation")
+        with self.lock:
+            self._audit(user, "followup_delete", pid, f["entry_ref"],
+                        f"followup={fid} target={f['target']} "
+                        f"{f['prompt'][:160]}")
+            self.db.execute(
+                "DELETE FROM auto_deliveries WHERE followup_id=?", (fid,))
+            self.db.execute("DELETE FROM followups WHERE id=?", (fid,))
+            self._bump(); self.db.commit()
+        return {"deleted_followup": fid, "project_id": pid}
+    def web_revoke_grant(self, user, pid, agent, confirm=False, wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        if confirm is not True:
+            raise PermissionError("grant revoke requires confirmation")
+        role = self.role(agent, pid)
+        if role is None:
+            raise KeyError(f"agent {agent} has no grant in this project")
+        if role == "owner":
+            raise PermissionError("owner grant cannot be revoked here")
+        with self.lock:
+            self.db.execute(
+                "DELETE FROM grants WHERE agent=? AND project_id=?",
+                (agent, pid))
+            self.db.execute(
+                "DELETE FROM acks WHERE agent=? AND project_id=?",
+                (agent, pid))
+            self.db.execute(
+                "UPDATE claims SET active=0 WHERE agent=? AND active=1 "
+                "AND entry_id IN (SELECT id FROM entries WHERE project_id=?)",
+                (agent, pid))
+            self._audit(user, "grant_revoke", pid,
+                        detail=f"agent={agent} role={role}")
+            self._bump(); self.db.commit()
+        return {"revoked_agent": agent, "project_id": pid}
+    def web_auto_reprompt_set(self, user, pid, enabled,
+                              cooldown_seconds=None, wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        return self.auto_reprompt_set(user, pid, enabled, cooldown_seconds)
+    def web_auto_reprompt_pause(self, user, pid, agent, paused=True,
+                                wp_id=None):
+        self._require_owner(user, pid, wp_id)
+        return self.auto_reprompt_pause_agent(user, pid, agent, paused)
     def overview(self, agent):
         rows=self.db.execute("""SELECT p.id,p.slug,p.name FROM projects p JOIN grants g ON g.project_id=p.id
                                 WHERE g.agent=? ORDER BY p.id""",(agent,)).fetchall()
@@ -2019,38 +2396,55 @@ def login_portal_url(board, proof_params, tab=None):
     if tab: params["tab"]=tab
     return board.login_portal_url+"/?"+urlencode(params)
 
-def consent_ui(board, request_id):
-    """Human consent page. No password form ever: Markus selects the
-    projects here, login + decision happen on ailinux.me (WordPress),
-    the mu-plugin returns a signed, request-bound assertion that also
-    carries the selection. Without a selection there is no approval."""
+def consent_ui(board, request_id, consent_info=None, consent_token=""):
+    """Human consent page, Slice 13 order: login first, then choose.
+
+    Unauthenticated: client/agent/role/scope only, NO project names or
+    list (no leak). After AILinux login (consent session cookie) the
+    human sees only their own projects and picks/creates, then the
+    grant is created. No password form ever.
+    """
     try:
         d=board.oauth_consent_details(request_id)
     except (KeyError,ValueError) as e:
         return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Consent</title>"
                 f"<h1>Consent</h1><p>{html.escape(str(e))}</p>").encode()
-    preselected={pr["id"] for pr in d["projects"]}
     csrf=board.consent_csrf_token(request_id)
     active=d["proof_configured"] and d["status"]=="pending_human_consent" and not d["expired"]
-    boxes="".join(
-        f'<label><input type="checkbox" name="projectsheets_projects" '
-        f'value="{pr["id"]}"{" checked" if pr["id"] in preselected else ""}> '
-        f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
-        for pr in d["available_projects"]) or "<p>Noch keine Projekte vorhanden.</p>"
-    if active:
+    if active and consent_info:
+        user=consent_info["user"]; wp_id=consent_info.get("wp_user_id")
+        own=board.owner_projects(user, wp_id)
+        preselected=set(d.get("preselected_project_ids") or [])
+        boxes="".join(
+            f'<label><input type="checkbox" name="projectsheets_projects" '
+            f'value="{pr["id"]}"{" checked" if pr["id"] in preselected else ""}> '
+            f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
+            for pr in own) or "<p>Du hast noch keine eigenen Projekte.</p>"
+        scsrf=board.consent_session_csrf(consent_token)
+        form=f"""<p>Angemeldet als {html.escape(user)}. Wähle deine eigenen
+Projekte für diese KI (mindestens eins, oder lege ein neues an — ohne
+Auswahl keine Freigabe):</p>
+<form method="post" action="/oauth/consent/decide-session">
+<input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
+<input type="hidden" name="csrf_token" value="{html.escape(scsrf)}">
+<fieldset><legend>Deine Projekte</legend>
+{boxes}
+<label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
+maxlength="120" placeholder="Projektname"></label>
+</fieldset>
+<button type="submit" name="approved" value="true">Freigeben</button>
+<button type="submit" name="approved" value="false">Ablehnen</button>
+</form>"""
+    elif active:
         form=f"""<form method="post" action="/oauth/consent/login-start">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_consent" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
 <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
-<fieldset><legend>Projekte für diese KI (mindestens eins wählen
-oder ein neues anlegen — ohne Auswahl keine Freigabe)</legend>
-{boxes}
-<label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
-maxlength="120" placeholder="Projektname"></label>
-</fieldset>
-<button type="submit" name="tab" value="login">Über login.ailinux.me anmelden und entscheiden</button>
-<button type="submit" name="tab" value="register">Konto erstellen und entscheiden</button>
+<p>Erst mit deinem AILinux-Konto anmelden, danach wählst du deine
+eigenen Projekte aus. Vor der Anmeldung werden keine Projekte gezeigt.</p>
+<button type="submit" name="tab" value="login">Über login.ailinux.me anmelden</button>
+<button type="submit" name="tab" value="register">Konto erstellen</button>
 <button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Direkt über WordPress (Fallback)</button>
 </form>"""
     else:
@@ -2064,7 +2458,8 @@ maxlength="120" placeholder="Projektname"></label>
 <h1>AILinux ProjectSheets — Consent</h1>
 <p>Eine KI möchte sich verbinden. Prüfe genau, was du freigibst.
 Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.
-Grants entstehen erst mit deiner Entscheidung, nur für die gewählten Projekte.</p>
+Grants entstehen erst mit deiner Entscheidung, nur für deine gewählten
+eigenen Projekte.</p>
 <ul>
 <li>Client: {html.escape(d['client'])}</li>
 <li>Redirect (Code geht nur hierhin): {html.escape(d.get('redirect_uri',''))}</li>
@@ -2075,8 +2470,8 @@ Grants entstehen erst mit deiner Entscheidung, nur für die gewählten Projekte.
 <li>Status: {html.escape(d['status'])}{' (abgelaufen)' if d['expired'] else ''}</li>
 </ul>
 <p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
-AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Danach
-bestätigt WordPress serverseitig die Admin-Berechtigung. Hier gibt es kein
+AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Derselbe
+WordPress-User steuert Web-UI und KI-Grants. Hier gibt es kein
 Passwortfeld und die KI sieht nie ein Passwort.</p>
 {form}""".encode()
 
@@ -2107,9 +2502,9 @@ def login_ui(board):
 <h1>AILinux ProjectSheets — Login</h1>
 <p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
 AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Danach
-bestätigt WordPress serverseitig die Admin-Berechtigung und ProjectSheets
-setzt die eigene Session. Hier gibt es kein Passwortfeld. Schreiben im
-Web darf nur der jeweilige Projekt-Owner; jede Schreibaktion braucht
+bestätigt WordPress serverseitig deine Identität und ProjectSheets
+setzt die eigene Session. Hier gibt es kein Passwortfeld. Du siehst und schreibst nur deine
+eigenen Projekte; jede Schreibaktion braucht
 Session plus CSRF-Token.</p>
 {form}
 <p><a href="/">Zurück zum Board</a></p>""".encode()
@@ -2119,16 +2514,18 @@ def _options(values, current):
         f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>'
         f'{html.escape(v)}</option>' for v in values)
 
-def web_ui(board, user=None, csrf="", message=""):
-    projects=board.db.execute("SELECT * FROM projects ORDER BY id").fetchall()
-    own_ids={p["id"] for p in board.owner_projects(user)} if user else set()
+def web_ui(board, user=None, csrf="", message="", wp_id=None):
+    # Slice 13: anonymous sees no projects at all; a logged-in
+    # AILinux user sees and edits/deletes only their own projects.
+    projects=board.owner_projects(user, wp_id) if user else []
     out=["<!doctype html><meta charset=utf-8><title>ProjectSheets</title>",
          "<h1>AILinux ProjectSheets</h1>"]
     if message:
         out.append(f"<p><strong>{html.escape(message)}</strong></p>")
     if user:
         out.append(
-            f"<p>Angemeldet als {html.escape(user)} (Owner-Schreiben aktiv). "
+            f"<p>Angemeldet als {html.escape(user)}. Du siehst nur deine "
+            f"eigenen Projekte und kannst alles darin bearbeiten und löschen. "
             f'<form method="post" action="/logout" style="display:inline">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
             "<button type=\"submit\">Abmelden</button></form></p>"
@@ -2139,34 +2536,55 @@ def web_ui(board, user=None, csrf="", message=""):
             '<label>Ziel <input type="text" name="goal" maxlength="2000"></label> '
             '<button type="submit">Projekt anlegen</button></form>')
     else:
-        out.append('<p>Read-only Ansicht. <a href="/login">Als Owner anmelden</a>, '
-                   "um Projekte, Einträge und Chat im Web zu schreiben. "
-                   "Auto-Reprompt nur für freigegebene Folgeprompts, standardmäßig aus, "
-                   "Owner schaltet je Projekt ein, Kill-Switch beim Owner.</p>")
+        out.append('<p>Bitte <a href="/login">mit deinem AILinux-Konto anmelden</a>, '
+                   "um deine Projekte zu sehen, zu bearbeiten und zu löschen. "
+                   "Vor der Anmeldung werden keine Projekte gezeigt.</p>")
+    def hidden(**kw):
+        return "".join(
+            f'<input type="hidden" name="{k}" value="{html.escape(str(v), quote=True)}">'
+            for k, v in kw.items())
     for p in projects:
-        own = p["id"] in own_ids
-        out.append(f'<h2 id="project-{p["id"]}">{html.escape(p["name"])} ({html.escape(p["slug"])})</h2><p>{html.escape(p["goal"] or "")}</p>')
-        settings=board._auto_settings(p["id"])
+        pid=p["id"]
+        out.append(f'<h2 id="project-{pid}">{html.escape(p["name"])} ({html.escape(p["slug"])})</h2><p>{html.escape(p["goal"] or "")}</p>')
+        out.append(
+            f'<details><summary>Projekt bearbeiten / löschen</summary>'
+            '<form method="post" action="/web/projects/update">'
+            + hidden(csrf_token=csrf, project_id=pid) +
+            f'<label>Name <input type="text" name="name" maxlength="120" required value="{html.escape(p["name"], quote=True)}"></label> '
+            f'<label>Ziel <input type="text" name="goal" maxlength="2000" value="{html.escape(p["goal"] or "", quote=True)}"></label> '
+            '<button type="submit">Projekt speichern</button></form>'
+            '<form method="post" action="/web/projects/delete">'
+            + hidden(csrf_token=csrf, project_id=pid) +
+            '<label>Zum Löschen Projektnamen exakt eintippen '
+            '<input type="text" name="confirm_name" required></label> '
+            '<button type="submit">Projekt endgültig löschen</button></form></details>')
+        settings=board._auto_settings(pid)
         paused=[r[0] for r in board.db.execute(
             "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? AND paused=1 ORDER BY agent",
-            (p["id"],))]
+            (pid,))]
         out.append(f"<p>Auto-Reprompt: {'an' if settings['enabled'] else 'aus'} "
                    f"(Cooldown {settings['cooldown_seconds']}s"
                    f"{', pausiert: '+html.escape(', '.join(paused)) if paused else ''})</p>")
-        if own:
-            out.append(
-                "<h3>Neuer Eintrag</h3>"
-                '<form method="post" action="/web/entries">'
-                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-                f'<input type="hidden" name="project_id" value="{p["id"]}">'
-                f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, "todo")}</select></label> '
-                '<label>Titel <input type="text" name="title" maxlength="300" required></label> '
-                f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
-                '<label>Gate <input type="text" name="gate" maxlength="120"></label><br>'
-                '<label>Text<br><textarea name="body" rows="3" cols="70"></textarea></label><br>'
-                '<button type="submit">Eintrag erstellen</button></form>')
+        out.append(
+            '<form method="post" action="/web/auto-reprompt">'
+            + hidden(csrf_token=csrf, project_id=pid) +
+            f'<label>Auto-Reprompt <select name="enabled">'
+            f'<option value="false"{" selected" if not settings["enabled"] else ""}>aus</option>'
+            f'<option value="true"{" selected" if settings["enabled"] else ""}>an</option></select></label> '
+            f'<label>Cooldown (s) <input type="number" name="cooldown_seconds" min="0" max="86400" value="{settings["cooldown_seconds"]}"></label> '
+            '<button type="submit">Auto-Reprompt speichern</button></form>')
+        out.append(
+            "<h3>Neuer Eintrag</h3>"
+            '<form method="post" action="/web/entries">'
+            + hidden(csrf_token=csrf, project_id=pid) +
+            f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, "todo")}</select></label> '
+            '<label>Titel <input type="text" name="title" maxlength="300" required></label> '
+            f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
+            '<label>Gate <input type="text" name="gate" maxlength="120"></label><br>'
+            '<label>Text<br><textarea name="body" rows="3" cols="70"></textarea></label><br>'
+            '<button type="submit">Eintrag erstellen</button></form>')
         for sheet in STANDARD_SHEETS:
-            rows=board.db.execute("SELECT * FROM entries WHERE project_id=? AND sheet=? ORDER BY id",(p["id"],sheet)).fetchall()
+            rows=board.db.execute("SELECT * FROM entries WHERE project_id=? AND sheet=? ORDER BY id",(pid,sheet)).fetchall()
             out.append(f"<h3>{sheet} ({len(rows)})</h3><ul>")
             for e in rows:
                 claim=board.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(e["id"],)).fetchone()
@@ -2186,26 +2604,29 @@ def web_ui(board, user=None, csrf="", message=""):
                     out.append(f"<br>{html.escape(e['body'])}")
                 if e["evidence"]:
                     out.append(f"<br>Evidence: {html.escape(e['evidence'])}")
-                if own:
-                    out.append(
-                        f'<details><summary>Eintrag #{e["id"]} bearbeiten</summary>'
-                        '<form method="post" action="/web/entries/update">'
-                        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-                        f'<input type="hidden" name="entry_id" value="{e["id"]}">'
-                        f'<input type="hidden" name="version" value="{e["version"]}">'
-                        f'<label>Titel <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
-                        f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
-                        f'<label>Status <select name="status">{_options(sorted(STATUSES), e["status"])}</select></label> '
-                        f'<label>Gate <input type="text" name="gate" maxlength="120" value="{html.escape(e["gate"] or "", quote=True)}"></label><br>'
-                        f'<label>Text<br><textarea name="body" rows="3" cols="70">{html.escape(e["body"] or "")}</textarea></label><br>'
-                        '<label>Evidence hinzufügen <input type="text" name="evidence" maxlength="1000"></label> '
-                        '<label>Grund (verworfen) <input type="text" name="reason" maxlength="500"></label> '
-                        '<button type="submit">Speichern</button></form></details>')
+                out.append(
+                    f'<details><summary>Eintrag #{e["id"]} bearbeiten</summary>'
+                    '<form method="post" action="/web/entries/update">'
+                    + hidden(csrf_token=csrf, entry_id=e["id"], version=e["version"]) +
+                    f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, e["sheet"])}</select></label> '
+                    f'<label>Titel <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
+                    f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
+                    f'<label>Status <select name="status">{_options(sorted(STATUSES), e["status"])}</select></label> '
+                    f'<label>Gate <input type="text" name="gate" maxlength="120" value="{html.escape(e["gate"] or "", quote=True)}"></label><br>'
+                    f'<label>Text<br><textarea name="body" rows="3" cols="70">{html.escape(e["body"] or "")}</textarea></label><br>'
+                    f'<label>Evidence<br><textarea name="evidence" rows="2" cols="70">{html.escape(e["evidence"] or "")}</textarea></label><br>'
+                    '<label>Grund (verworfen) <input type="text" name="reason" maxlength="500"></label> '
+                    '<button type="submit">Speichern</button></form>'
+                    '<form method="post" action="/web/entries/delete">'
+                    + hidden(csrf_token=csrf, entry_id=e["id"]) +
+                    '<label><input type="checkbox" name="confirm" value="1" required> '
+                    'Eintrag endgültig löschen</label> '
+                    '<button type="submit">Eintrag löschen</button></form></details>')
                 out.append("</li>")
             out.append("</ul>")
             if sheet=="folgeprompts":
                 fus=board.db.execute(
-                    "SELECT * FROM followups WHERE project_id=? ORDER BY id",(p["id"],)).fetchall()
+                    "SELECT * FROM followups WHERE project_id=? ORDER BY id",(pid,)).fetchall()
                 out.append(f"<h4>Folgeprompt-Speicher ({len(fus)})</h4><ul>")
                 for f in fus:
                     delivery=board.db.execute(
@@ -2217,39 +2638,80 @@ def web_ui(board, user=None, csrf="", message=""):
                                f"{html.escape(f['author'])} -&gt; {html.escape(f['target'])} "
                                f"Tiefe {f['chain_depth']}: {html.escape(f['title'] or f['prompt'][:120])}"
                                f"{' Grund: '+html.escape(f['reason']) if f['reason'] else ''}"
-                               f"{html.escape(delivered)}</li>")
+                               f"{html.escape(delivered)}")
+                    out.append(
+                        f'<details><summary>Folgeprompt #{f["id"]} bearbeiten</summary>'
+                        '<form method="post" action="/web/followups/update">'
+                        + hidden(csrf_token=csrf, followup_id=f["id"]) +
+                        f'<label>Titel <input type="text" name="title" maxlength="300" value="{html.escape(f["title"] or "", quote=True)}"></label> '
+                        f'<label>Ziel <input type="text" name="target" value="{html.escape(f["target"], quote=True)}"></label> '
+                        f'<label>Status <select name="status">{_options(sorted(FOLLOWUP_STATUSES), f["status"])}</select></label><br>'
+                        f'<label>Prompt<br><textarea name="prompt" rows="3" cols="70">{html.escape(f["prompt"])}</textarea></label><br>'
+                        f'<label>Grund <input type="text" name="reason" maxlength="500" value="{html.escape(f["reason"] or "", quote=True)}"></label> '
+                        '<button type="submit">Speichern</button></form>'
+                        '<form method="post" action="/web/followups/delete">'
+                        + hidden(csrf_token=csrf, followup_id=f["id"]) +
+                        '<label><input type="checkbox" name="confirm" value="1" required> '
+                        'Folgeprompt endgültig löschen</label> '
+                        '<button type="submit">Folgeprompt löschen</button></form></details></li>')
                 out.append("</ul>")
             if sheet=="chat":
                 msgs=board.db.execute(
                     "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
-                    (p["id"],CHAT_MAX_LIMIT)).fetchall()
+                    (pid,CHAT_MAX_LIMIT)).fetchall()
                 out.append(f"<h4>Gruppenchat ({len(msgs)} letzte Nachrichten)</h4><ul>")
                 for m in reversed(msgs):
                     refs=json.loads(m["entry_refs"] or "[]")
                     ref_text=(" refs:" + ",".join(f"#{r}" for r in refs)) if refs else ""
                     when=time.strftime("%Y-%m-%d %H:%M",time.localtime(m["created_at"]))
                     kind=f" [{html.escape(m['kind'])}]" if m["kind"]!="message" else ""
+                    edited=" (bearbeitet)" if m["edited_at"] else ""
                     out.append(f"<li>#{m['id']} [{when}]{kind} {html.escape(m['author'])}: "
-                               f"{html.escape(m['body'])}{html.escape(ref_text)}</li>")
-                out.append("</ul>")
-                if own:
+                               f"{html.escape(m['body'])}{html.escape(ref_text)}{edited}")
                     out.append(
-                        '<form method="post" action="/web/chat">'
-                        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-                        f'<input type="hidden" name="project_id" value="{p["id"]}">'
-                        '<label>Chat-Nachricht<br>'
-                        f'<textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label><br>'
-                        '<label>Eintrag-Refs (IDs, Komma) <input type="text" name="entry_refs"></label> '
-                        '<button type="submit">Chat posten</button></form>')
-        agents=[r[0] for r in board.db.execute(
-            "SELECT agent FROM grants WHERE project_id=? ORDER BY agent",(p["id"],))]
-        out.append("<h3>Budgets heute</h3><ul>")
-        for ag in agents:
-            st=board.budget_status(ag,p["id"])
+                        f'<details><summary>Nachricht #{m["id"]} bearbeiten</summary>'
+                        '<form method="post" action="/web/chat/update">'
+                        + hidden(csrf_token=csrf, message_id=m["id"]) +
+                        f'<label>Text<br><textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}">{html.escape(m["body"])}</textarea></label><br>'
+                        '<button type="submit">Speichern</button></form>'
+                        '<form method="post" action="/web/chat/delete">'
+                        + hidden(csrf_token=csrf, message_id=m["id"]) +
+                        '<label><input type="checkbox" name="confirm" value="1" required> '
+                        'Nachricht endgültig löschen</label> '
+                        '<button type="submit">Nachricht löschen</button></form></details></li>')
+                out.append("</ul>")
+                out.append(
+                    '<form method="post" action="/web/chat">'
+                    + hidden(csrf_token=csrf, project_id=pid) +
+                    '<label>Chat-Nachricht<br>'
+                    f'<textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label><br>'
+                    '<label>Eintrag-Refs (IDs, Komma) <input type="text" name="entry_refs"></label> '
+                    '<button type="submit">Chat posten</button></form>')
+        grants=board.db.execute(
+            "SELECT agent,role FROM grants WHERE project_id=? ORDER BY agent",
+            (pid,)).fetchall()
+        out.append("<h3>Agenten-Grants &amp; Budgets heute</h3><ul>")
+        for g in grants:
+            ag=g["agent"]
+            st=board.budget_status(ag,pid)
             parts=", ".join(f"{cls} {v['used_today']}/{v['daily_limit']}"
                             for cls,v in st["classes"].items())
-            out.append(f"<li>{html.escape(ag)}{' (owner, exempt)' if st['owner_exempt'] else ''}: "
-                       f"{html.escape(parts)}</li>")
+            out.append(f"<li>{html.escape(ag)} [{html.escape(g['role'])}]"
+                       f"{' (owner, exempt)' if st['owner_exempt'] else ''}: "
+                       f"{html.escape(parts)}")
+            if g["role"]!="owner":
+                is_paused=ag in paused
+                out.append(
+                    '<form method="post" action="/web/auto-reprompt/pause" style="display:inline">'
+                    + hidden(csrf_token=csrf, project_id=pid, agent=ag,
+                             paused="false" if is_paused else "true") +
+                    f'<button type="submit">Auto-Reprompt {"fortsetzen" if is_paused else "pausieren"}</button></form> '
+                    '<form method="post" action="/web/grants/delete" style="display:inline">'
+                    + hidden(csrf_token=csrf, project_id=pid, agent=ag) +
+                    '<label><input type="checkbox" name="confirm" value="1" required> '
+                    'Grant widerrufen</label> '
+                    '<button type="submit">Grant löschen</button></form>')
+            out.append("</li>")
         out.append("</ul>")
     return "".join(out).encode()
 
@@ -2289,21 +2751,32 @@ class H(BaseHTTPRequestHandler):
         secure="; Secure" if BASE_URL.startswith("https://") else ""
         return (f"{WEB_SESSION_COOKIE}={token}; Path=/; HttpOnly; "
                 f"SameSite=Lax; Max-Age={max_age}{secure}")
-    def _require_web_user(self,body):
+    def _cookie_value(self,name):
+        for part in self.headers.get("Cookie","").split(";"):
+            n,sep,value=part.strip().partition("=")
+            if sep and n==name:
+                return value
+        return ""
+    def _require_web_session(self,body):
         token=self._session_token()
-        user=BOARD.web_session_user(token)
-        if not user:
-            raise PermissionError("web login required")
+        info=BOARD.web_session_info(token)
+        if not info:
+            raise UnauthorizedError("web login required")
         BOARD.check_web_csrf(token,body.get("csrf_token",""))
-        return user
+        return info["user"], info.get("wp_user_id")
+    def _require_web_user(self,body):
+        return self._require_web_session(body)[0]
     def do_GET(self):
         parsed=urlparse(self.path); path=parsed.path
         if path in ("/","/index.html"):
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
-            token=self._session_token(); user=BOARD.web_session_user(token)
+            token=self._session_token()
+            info=BOARD.web_session_info(token)
+            user=info["user"] if info else None
             data=web_ui(BOARD,user=user,
                         csrf=BOARD.web_csrf_token(token) if user else "",
-                        message=q.get("msg","")[:200])
+                        message=q.get("msg","")[:200],
+                        wp_id=info.get("wp_user_id") if info else None)
             self._html(200,data)
         elif path=="/login":
             if BOARD.web_session_user(self._session_token()):
@@ -2321,7 +2794,10 @@ class H(BaseHTTPRequestHandler):
             self._j(200,authorization_server_metadata())
         elif path=="/oauth/consent":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
-            data=consent_ui(BOARD,q.get("request_id",""))
+            ctoken=self._cookie_value("ps_consent")
+            cinfo=BOARD.consent_session_info(q.get("request_id",""),ctoken)
+            data=consent_ui(BOARD,q.get("request_id",""),
+                            consent_info=cinfo,consent_token=ctoken)
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
             self._oauth_headers(); self.end_headers(); self.wfile.write(data)
@@ -2428,6 +2904,52 @@ class H(BaseHTTPRequestHandler):
                     params={"error":result.get("error","access_denied")}
                 if result.get("state"): params["state"]=result["state"]
                 return self._redirect(_append_query(result["redirect_uri"],params))
+            if path=="/oauth/consent/login-callback":
+                proof=body.get("proof") if isinstance(body.get("proof"),dict) else {
+                    k:body.get(k) for k in ("wordpress_user","mock","assertion")
+                    if k in body}
+                if isinstance(proof.get("mock"),str):
+                    proof["mock"]=proof["mock"].lower() in ("1","true","yes")
+                rid=body.get("request_id") or body.get("projectsheets_consent","")
+                result=BOARD.consent_login_complete(
+                    rid,body.get("csrf_token",""),proof)
+                secure="; Secure" if BASE_URL.startswith("https://") else ""
+                cookie=(f"ps_consent={result['consent_token']}; Path=/oauth; "
+                        f"HttpOnly; SameSite=Lax; Max-Age=600{secure}")
+                self.send_response(303)
+                self.send_header("Location","/oauth/consent?"+urlencode(
+                    {"request_id":rid}))
+                self.send_header("Set-Cookie",cookie)
+                self._oauth_headers(); self.end_headers(); return
+            if path=="/oauth/consent/decide-session":
+                sel=body.get("project_ids")
+                if isinstance(sel,str):
+                    sel=[int(x) for x in sel.split(",") if x.strip()]
+                elif isinstance(sel,list):
+                    sel=[int(x) for x in sel]
+                else:
+                    sel=[]
+                approved=body.get("approved")
+                if isinstance(approved,str):
+                    approved=approved.lower() in ("1","true","yes")
+                result=BOARD.consent_decide_session(
+                    body.get("request_id",""),
+                    self._cookie_value("ps_consent"),
+                    body.get("csrf_token",""),approved=bool(approved),
+                    project_ids=sel,
+                    new_project_name=body.get("projectsheets_new_project") or None)
+                if result["status"]=="approved":
+                    params={"code":result["code"]}
+                else:
+                    params={"error":result.get("error","access_denied")}
+                if result.get("state"): params["state"]=result["state"]
+                self.send_response(302)
+                self.send_header("Location",
+                                 _append_query(result["redirect_uri"],params))
+                self.send_header("Set-Cookie",
+                                 "ps_consent=; Path=/oauth; HttpOnly; "
+                                 "SameSite=Lax; Max-Age=0")
+                self._oauth_headers(); self.end_headers(); return
             if path=="/oauth/token":
                 if body.get("grant_type")=="refresh_token":
                     return self._j(200,BOARD.oauth_refresh_token(
@@ -2457,39 +2979,110 @@ class H(BaseHTTPRequestHandler):
                 BOARD.web_logout(self._session_token())
                 return self._web_redirect(
                     "/",cookie=self._session_cookie("",max_age=0))
-            if path=="/web/projects":
-                user=self._require_web_user(body)
-                pid=BOARD.web_create_project(
-                    user,body.get("name",""),body.get("goal",""))
-                return self._web_redirect(f"/?msg=Projekt+angelegt#project-{pid}")
-            if path=="/web/entries":
-                user=self._require_web_user(body)
-                pid=int(body.get("project_id") or 0)
-                BOARD.web_create_entry(
-                    user,pid,body.get("sheet","todo"),body.get("title",""),
-                    body.get("body",""),body.get("priority","normal"),
-                    body.get("gate",""))
-                return self._web_redirect(f"/?msg=Eintrag+erstellt#project-{pid}")
-            if path=="/web/entries/update":
-                user=self._require_web_user(body)
-                eid=int(body.get("entry_id") or 0)
-                entry=BOARD.web_update_entry(
-                    user,eid,
-                    {k:body.get(k,"") for k in
-                     ("title","body","priority","gate")},
-                    int(body.get("version") or 0),
-                    status=body.get("status") or None,
-                    reason=body.get("reason",""),
-                    evidence=body.get("evidence") or None)
-                return self._web_redirect(
-                    f"/?msg=Eintrag+gespeichert#project-{entry['project_id']}")
-            if path=="/web/chat":
-                user=self._require_web_user(body)
-                pid=int(body.get("project_id") or 0)
-                refs=[int(x) for x in str(body.get("entry_refs","")).split(",")
-                      if x.strip()]
-                BOARD.web_chat_post(user,pid,body.get("body",""),refs)
-                return self._web_redirect(f"/?msg=Chat+gepostet#project-{pid}")
+            if path.startswith("/web/"):
+                user,wp_id=self._require_web_session(body)
+                confirm=str(body.get("confirm","")).lower() in ("1","true","yes","on")
+                def _pid(): return int(body.get("project_id") or 0)
+                if path=="/web/projects":
+                    pid=BOARD.web_create_project(
+                        user,body.get("name",""),body.get("goal",""),
+                        wp_id=wp_id)
+                    return self._web_redirect(f"/?msg=Projekt+angelegt#project-{pid}")
+                if path=="/web/projects/update":
+                    pid=_pid()
+                    BOARD.web_update_project(
+                        user,pid,body.get("name",""),body.get("goal",""),
+                        wp_id=wp_id)
+                    return self._web_redirect(f"/?msg=Projekt+gespeichert#project-{pid}")
+                if path=="/web/projects/delete":
+                    BOARD.web_delete_project(
+                        user,_pid(),body.get("confirm_name",""),wp_id=wp_id)
+                    return self._web_redirect("/?msg=Projekt+geloescht")
+                if path=="/web/entries":
+                    pid=_pid()
+                    BOARD.web_create_entry(
+                        user,pid,body.get("sheet","todo"),body.get("title",""),
+                        body.get("body",""),body.get("priority","normal"),
+                        body.get("gate",""),wp_id=wp_id)
+                    return self._web_redirect(f"/?msg=Eintrag+erstellt#project-{pid}")
+                if path=="/web/entries/update":
+                    eid=int(body.get("entry_id") or 0)
+                    entry=BOARD.web_update_entry(
+                        user,eid,
+                        {k:body.get(k,"") for k in
+                         ("title","body","priority","gate","sheet")},
+                        int(body.get("version") or 0),
+                        status=body.get("status") or None,
+                        reason=body.get("reason",""),
+                        evidence=body.get("evidence"),wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Eintrag+gespeichert#project-{entry['project_id']}")
+                if path=="/web/entries/delete":
+                    r=BOARD.web_delete_entry(
+                        user,int(body.get("entry_id") or 0),confirm,
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Eintrag+geloescht#project-{r['project_id']}")
+                if path=="/web/chat":
+                    pid=_pid()
+                    refs=[int(x) for x in str(body.get("entry_refs","")).split(",")
+                          if x.strip()]
+                    BOARD.web_chat_post(user,pid,body.get("body",""),refs,
+                                        wp_id=wp_id)
+                    return self._web_redirect(f"/?msg=Chat+gepostet#project-{pid}")
+                if path=="/web/chat/update":
+                    r=BOARD.web_chat_update(
+                        user,int(body.get("message_id") or 0),
+                        body.get("body",""),wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Nachricht+gespeichert#project-{r['project_id']}")
+                if path=="/web/chat/delete":
+                    r=BOARD.web_chat_delete(
+                        user,int(body.get("message_id") or 0),confirm,
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Nachricht+geloescht#project-{r['project_id']}")
+                if path=="/web/followups/update":
+                    r=BOARD.web_followup_update(
+                        user,int(body.get("followup_id") or 0),
+                        {k:body.get(k,"") for k in
+                         ("title","prompt","reason","target","status")},
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Folgeprompt+gespeichert#project-{r['project_id']}")
+                if path=="/web/followups/delete":
+                    r=BOARD.web_followup_delete(
+                        user,int(body.get("followup_id") or 0),confirm,
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Folgeprompt+geloescht#project-{r['project_id']}")
+                if path=="/web/grants/delete":
+                    pid=_pid()
+                    BOARD.web_revoke_grant(user,pid,body.get("agent",""),
+                                           confirm,wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Grant+widerrufen#project-{pid}")
+                if path=="/web/auto-reprompt":
+                    pid=_pid()
+                    enabled=str(body.get("enabled","")).lower() in (
+                        "1","true","yes","on")
+                    cooldown=body.get("cooldown_seconds")
+                    BOARD.web_auto_reprompt_set(
+                        user,pid,enabled,
+                        int(cooldown) if str(cooldown or "").strip() else None,
+                        wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Auto-Reprompt+gespeichert#project-{pid}")
+                if path=="/web/auto-reprompt/pause":
+                    pid=_pid()
+                    paused=str(body.get("paused","true")).lower() in (
+                        "1","true","yes","on")
+                    BOARD.web_auto_reprompt_pause(
+                        user,pid,body.get("agent",""),paused,wp_id=wp_id)
+                    return self._web_redirect(
+                        f"/?msg=Auto-Reprompt+Pause+gespeichert#project-{pid}")
+                return self._j(404,{"error":"not found"})
+        except UnauthorizedError as e: return self._j(401,{"error":str(e)})
         except PermissionError as e: return self._j(403,{"error":str(e)})
         except (ValueError,KeyError) as e: return self._j(400,{"error":str(e)})
         if path!="/v1/mcp":

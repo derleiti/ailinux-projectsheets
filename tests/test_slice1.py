@@ -52,6 +52,6 @@ class Slice1(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.b.create_entry("nova",self.pid,"todo","leak","ghp_"+"A"*24)
     def test_web_ui_renders(self):
-        page=web_ui(self.b).decode()
+        page=web_ui(self.b,user='markus').decode()
         self.assertIn("ProjectSheets",page); self.assertIn("Fix CI",page)
 if __name__=="__main__": unittest.main()

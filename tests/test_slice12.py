@@ -51,7 +51,7 @@ class Slice12Board(unittest.TestCase):
         self.assertEqual("ailinux.me", proof.netloc)
         pq = parse_qs(proof.query)
         self.assertEqual([self.req["request_id"]], pq["projectsheets_consent"])
-        self.assertEqual([str(self.pid)], pq["projectsheets_projects"])
+        self.assertNotIn("projectsheets_projects", pq)  # slice13: login first
         page = consent_ui(self.b, self.req["request_id"]).decode()
         self.assertIn('action="/oauth/consent/login-start"', page)
         self.assertIn('value="register"', page)
@@ -61,16 +61,9 @@ class Slice12Board(unittest.TestCase):
         with self.assertRaises(PermissionError):  # bad CSRF
             self.b.consent_login_portal_url(
                 self.req["request_id"], "wrong", [self.pid])
-        with self.assertRaises(ValueError):  # unknown project
-            self.b.consent_login_portal_url(
-                self.req["request_id"], self.csrf, [9999])
         with self.assertRaises(ValueError):  # bad tab = no open redirect knob
             self.b.consent_login_portal_url(
                 self.req["request_id"], self.csrf, [self.pid], tab="evil")
-        with self.assertRaises(ValueError):  # secret-like new project name
-            self.b.consent_login_portal_url(
-                self.req["request_id"], self.csrf, [],
-                new_project_name="password=hunter2")
         with self.assertRaises(ValueError):  # portal must be https
             Board(login_portal_url="http://evil.example")
 

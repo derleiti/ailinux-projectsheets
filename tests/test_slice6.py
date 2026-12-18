@@ -45,7 +45,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
         client, req, tokens = self.oauth_tokens()
         self.assertIn("refresh_token", tokens)
         self.assertEqual(3600, tokens["expires_in"])
-        self.assertEqual("nova-oauth", self.b.agent_for(tokens["access_token"]))
+        self.assertEqual("markus::nova-oauth", self.b.agent_for(tokens["access_token"]))
         stored = [r[0] for r in self.b.db.execute(
             "SELECT token_hash FROM oauth_refresh_tokens")]
         self.assertNotIn(tokens["refresh_token"], stored)
@@ -55,10 +55,10 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
             tokens["refresh_token"], client["client_id"], RESOURCE_URL)
         self.assertNotEqual(tokens["refresh_token"], rotated["refresh_token"])
         self.assertNotEqual(tokens["access_token"], rotated["access_token"])
-        self.assertEqual("nova-oauth", self.b.agent_for(rotated["access_token"]))
+        self.assertEqual("markus::nova-oauth", self.b.agent_for(rotated["access_token"]))
         # grants unchanged, no silent expansion
-        self.assertEqual("agent", self.b.role("nova-oauth", self.pid))
-        self.assertIsNone(self.b.role("nova-oauth", self.other))
+        self.assertEqual("agent", self.b.role("markus::nova-oauth", self.pid))
+        self.assertIsNone(self.b.role("markus::nova-oauth", self.other))
         actions = [a["action"] for a in self.b.audit_list("markus", self.pid)]
         self.assertIn("oauth_token_refreshed",
                       [r[0] for r in self.b.db.execute(
@@ -107,7 +107,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
         # refresh still mints a fresh access token
         rotated = self.b.oauth_refresh_token(
             tokens["refresh_token"], client["client_id"], RESOURCE_URL)
-        self.assertEqual("nova-oauth", self.b.agent_for(rotated["access_token"]))
+        self.assertEqual("markus::nova-oauth", self.b.agent_for(rotated["access_token"]))
 
     # --- Consent UI stub + WordPress proof interface ---
     def test_consent_ui_and_proof_gate(self):
@@ -259,10 +259,10 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
             b1.scheduler_tick()
             b1.db.close()
             b2 = Board(path)
-            self.assertEqual("agent-x", b2.agent_for(tokens["access_token"]))
+            self.assertEqual("markus::agent-x", b2.agent_for(tokens["access_token"]))
             rotated = b2.oauth_refresh_token(
                 tokens["refresh_token"], client["client_id"], RESOURCE_URL)
-            self.assertEqual("agent-x", b2.agent_for(rotated["access_token"]))
+            self.assertEqual("markus::agent-x", b2.agent_for(rotated["access_token"]))
             self.assertEqual(1, b2.scheduler_status()["ticks"])
             b2.db.close()
 

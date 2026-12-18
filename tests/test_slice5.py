@@ -172,7 +172,7 @@ class Slice5AutoReprompt(unittest.TestCase):
         self.assertEqual(36,len(TOOLS))
         self.enable()
         fid=self.approved(prompt="<script>alert(1)</script> weiter")
-        page=web_ui(self.b).decode()
+        page=web_ui(self.b,user='markus').decode()
         self.assertIn("Auto-Reprompt: an",page)
         self.assertIn("zugestellt als Eintrag",page)
         self.assertNotIn("<script>alert",page)

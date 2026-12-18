@@ -143,8 +143,8 @@ class Slice4FollowupsBudgets(unittest.TestCase):
         self.assertEqual(36,len(TOOLS))
         fid=self.store(prompt="<script>alert(1)</script> weiter",title="Titel <b>")
         page=web_ui(self.b,user='markus').decode()
-        self.assertIn("Folgeprompt-Speicher",page)
-        self.assertIn("Budgets heute",page)
+        self.assertIn("Follow-up prompt store",page)
+        self.assertIn("budgets today",page)
         self.assertIn("&lt;b&gt;",page)
         self.assertNotIn("<script>alert",page)
         with tempfile.TemporaryDirectory() as d:

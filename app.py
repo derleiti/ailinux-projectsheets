@@ -2511,6 +2511,35 @@ def login_portal_url(board, proof_params, tab=None):
     if tab: params["tab"]=tab
     return board.login_portal_url+"/?"+urlencode(params)
 
+def redirect_origin(uri):
+    """Origin of a validated OAuth redirect_uri, for CSP form-action.
+
+    CSP form-action governs the whole redirect chain after a form
+    submission. Live bug 2026-12-18 12:15 CET: approve POSTs arrived
+    and were approved, but the browser silently blocked the 302 to
+    https://chatgpt.com because the consent page policy allowed only
+    'self', ailinux.me and login.ailinux.me, so the Approve button
+    looked dead and no code was ever exchanged. The consent page
+    therefore carries exactly this request's validated callback
+    origin (never a blanket https:). Own hosts and non-https
+    (except loopback) never qualify, mirroring _check_redirect_uri.
+    """
+    try:
+        parsed = urlparse(uri or "")
+    except ValueError:
+        return ""
+    host = parsed.hostname or ""
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if not host or parsed.username or parsed.password or parsed.fragment:
+        return ""
+    if host in Board._OWN_HOSTS:
+        return ""
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        return ""
+    if parsed.scheme == "https" and "." not in host and not loopback:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
 def consent_ui(board, request_id, consent_info=None, consent_token=""):
     """Human consent page, Slice 13 order: login first, then choose.
 
@@ -2534,23 +2563,23 @@ def consent_ui(board, request_id, consent_info=None, consent_token=""):
             f'<label><input type="checkbox" name="projectsheets_projects" '
             f'value="{pr["id"]}"{" checked" if pr["id"] in preselected else ""}> '
             f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
-            for pr in own) or "<p>Du hast noch keine eigenen Projekte.</p>"
+            for pr in own) or "<p>You do not have any projects of your own yet.</p>"
         scsrf=board.consent_session_csrf(consent_token)
         sproof=board.consent_repeat_proof(request_id, consent_token)
-        form=f"""<p>Angemeldet als {html.escape(user)}. Wähle deine eigenen
-Projekte für diese KI (mindestens eins, oder lege ein neues an — ohne
-Auswahl keine Freigabe):</p>
+        form=f"""<p>Signed in as {html.escape(user)}. Choose your own
+projects for this AI (at least one, or create a new one — no
+selection, no grant):</p>
 <form method="post" action="/oauth/consent/decide-session">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="csrf_token" value="{html.escape(scsrf)}">
 <input type="hidden" name="consent_proof" value="{html.escape(sproof)}">
-<fieldset><legend>Deine Projekte</legend>
+<fieldset><legend>Your projects</legend>
 {boxes}
-<label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
-maxlength="120" placeholder="Projektname"></label>
+<label>Create a new project: <input type="text" name="projectsheets_new_project"
+maxlength="120" placeholder="Project name"></label>
 </fieldset>
-<button type="submit" name="approved" value="true">Freigeben</button>
-<button type="submit" name="approved" value="false">Ablehnen</button>
+<button type="submit" name="approved" value="true">Approve</button>
+<button type="submit" name="approved" value="false">Deny</button>
 </form>"""
     elif active:
         form=f"""<form method="post" action="/oauth/consent/login-start">
@@ -2558,38 +2587,39 @@ maxlength="120" placeholder="Projektname"></label>
 <input type="hidden" name="projectsheets_consent" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
 <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
-<p>Erst mit deinem AILinux-Konto anmelden, danach wählst du deine
-eigenen Projekte aus. Vor der Anmeldung werden keine Projekte gezeigt.</p>
-<button type="submit" name="tab" value="login">Über login.ailinux.me anmelden</button>
-<button type="submit" name="tab" value="register">Konto erstellen</button>
-<button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Direkt über WordPress (Fallback)</button>
+<p>Sign in with your AILinux account first, then choose your own
+projects. No projects are shown before you sign in.</p>
+<button type="submit" name="tab" value="login">Sign in via login.ailinux.me</button>
+<button type="submit" name="tab" value="register">Create an account</button>
+<button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Directly via WordPress (fallback)</button>
 </form>"""
     else:
-        form=('<p>Live-Proof ist noch nicht konfiguriert oder die Anfrage ist '
-              'abgelaufen/entschieden: Freigabe ist deaktiviert (Gate).</p>'
+        form=('<p>The live proof is not configured yet, or this request '
+              'has expired or was already decided: approval is disabled '
+              '(gate).</p>'
               f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-              '<button disabled>Freigeben</button>'
-              '<button disabled>Ablehnen</button>')
+              '<button disabled>Approve</button>'
+              '<button disabled>Deny</button>')
     return f"""<!doctype html><meta charset=utf-8>
 <title>ProjectSheets Consent</title>
 <h1>AILinux ProjectSheets — Consent</h1>
-<p>Eine KI möchte sich verbinden. Prüfe genau, was du freigibst.
-Ein Consent = eine widerrufbare Agenten-Identität, keine stille Ausweitung.
-Grants entstehen erst mit deiner Entscheidung, nur für deine gewählten
-eigenen Projekte.</p>
+<p>An AI wants to connect. Check carefully what you are approving.
+One consent = one revocable agent identity, no silent expansion.
+Grants are created only by your decision, and only for the projects
+of your own that you select.</p>
 <ul>
 <li>Client: {html.escape(d['client'])}</li>
-<li>Redirect (Code geht nur hierhin): {html.escape(d.get('redirect_uri',''))}</li>
+<li>Redirect (the code goes only here): {html.escape(d.get('redirect_uri',''))}</li>
 <li>Agent: {html.escape(d['agent'])}</li>
-<li>Rolle: {html.escape(d['role'])}</li>
+<li>Role: {html.escape(d['role'])}</li>
 <li>Scope: {html.escape(d['scope'])}</li>
 <li>Resource: {html.escape(d['resource'])}</li>
-<li>Status: {html.escape(d['status'])}{' (abgelaufen)' if d['expired'] else ''}</li>
+<li>Status: {html.escape(d['status'])}{' (expired)' if d['expired'] else ''}</li>
 </ul>
-<p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
-AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Derselbe
-WordPress-User steuert Web-UI und KI-Grants. Hier gibt es kein
-Passwortfeld und die KI sieht nie ein Passwort.</p>
+<p>Signing in or creating an account runs through login.ailinux.me
+with your AILinux account (registration may require an invite code).
+The same WordPress user controls the web UI and the AI grants. There
+is no password field here, and the AI never sees a password.</p>
 {form}""".encode()
 
 def login_ui(board):
@@ -2602,34 +2632,44 @@ def login_ui(board):
         return ("<!doctype html><meta charset=utf-8><title>ProjectSheets Login</title>"
                 "<h1>AILinux ProjectSheets — Login</h1>"
                 f"<p>{html.escape(str(e))}</p>"
-                '<p><a href="/">Zurück zum Board</a></p>').encode()
+                '<p><a href="/">Back to the board</a></p>').encode()
     proof_params=[("projectsheets_login",start["challenge"]),
                   ("projectsheets_csrf",start["csrf_token"])]
     portal=html.escape(login_portal_url(board,proof_params))
     portal_register=html.escape(login_portal_url(board,proof_params,tab="register"))
-    form = f"""<p><a href="{portal}"><button type="button">Über login.ailinux.me anmelden</button></a>
-<a href="{portal_register}"><button type="button">AILinux-Konto erstellen</button></a></p>
+    form = f"""<p><a href="{portal}"><button type="button">Sign in via login.ailinux.me</button></a>
+<a href="{portal_register}"><button type="button">Create an AILinux account</button></a></p>
 <form method="get" action="{html.escape(board.wordpress_site_url)}/">
 <input type="hidden" name="projectsheets_login" value="{html.escape(start['challenge'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(start['csrf_token'])}">
-<button type="submit">Direkt über WordPress (Fallback)</button>
+<button type="submit">Directly via WordPress (fallback)</button>
 </form>"""
     return f"""<!doctype html><meta charset=utf-8>
 <title>ProjectSheets Login</title>
 <h1>AILinux ProjectSheets — Login</h1>
-<p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
-AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Danach
-bestätigt WordPress serverseitig deine Identität und ProjectSheets
-setzt die eigene Session. Hier gibt es kein Passwortfeld. Du siehst und schreibst nur deine
-eigenen Projekte; jede Schreibaktion braucht
-Session plus CSRF-Token.</p>
+<p>Signing in or creating an account runs through login.ailinux.me
+with your AILinux account (registration may require an invite code).
+WordPress then confirms your identity server-side and ProjectSheets
+sets its own session. There is no password field here. You only see
+and write your own projects; every write needs a session plus a
+CSRF token.</p>
 {form}
-<p><a href="/">Zurück zum Board</a></p>""".encode()
+<p><a href="/">Back to the board</a></p>""".encode()
 
+UI_LABELS = {
+    "ziele": "goals", "implementierung": "implementation",
+    "folgeprompts": "follow-up prompts",
+    "offen": "open", "geclaimt": "claimed", "in_arbeit": "in progress",
+    "blockiert": "blocked", "erledigt": "done", "verworfen": "discarded",
+    "niedrig": "low", "hoch": "high", "kritisch": "critical",
+    "entwurf": "draft", "freigegeben": "approved",
+}
+def _label(value):
+    return UI_LABELS.get(value, value)
 def _options(values, current):
     return "".join(
         f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>'
-        f'{html.escape(v)}</option>' for v in values)
+        f'{html.escape(_label(v))}</option>' for v in values)
 
 def web_ui(board, user=None, csrf="", message="", wp_id=None):
     # Slice 13: anonymous sees no projects at all; a logged-in
@@ -2641,21 +2681,21 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
         out.append(f"<p><strong>{html.escape(message)}</strong></p>")
     if user:
         out.append(
-            f"<p>Angemeldet als {html.escape(user)}. Du siehst nur deine "
-            f"eigenen Projekte und kannst alles darin bearbeiten und löschen. "
+            f"<p>Signed in as {html.escape(user)}. You only see your "
+            f"own projects and can edit and delete everything in them. "
             f'<form method="post" action="/logout" style="display:inline">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-            "<button type=\"submit\">Abmelden</button></form></p>"
-            "<h2>Neues Projekt</h2>"
+            "<button type=\"submit\">Sign out</button></form></p>"
+            "<h2>New project</h2>"
             '<form method="post" action="/web/projects">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
             '<label>Name <input type="text" name="name" maxlength="120" required></label> '
-            '<label>Ziel <input type="text" name="goal" maxlength="2000"></label> '
-            '<button type="submit">Projekt anlegen</button></form>')
+            '<label>Goal <input type="text" name="goal" maxlength="2000"></label> '
+            '<button type="submit">Create project</button></form>')
     else:
-        out.append('<p>Bitte <a href="/login">mit deinem AILinux-Konto anmelden</a>, '
-                   "um deine Projekte zu sehen, zu bearbeiten und zu löschen. "
-                   "Vor der Anmeldung werden keine Projekte gezeigt.</p>")
+        out.append('<p>Please <a href="/login">sign in with your AILinux account</a> '
+                   "to see, edit and delete your projects. "
+                   "No projects are shown before you sign in.</p>")
     def hidden(**kw):
         return "".join(
             f'<input type="hidden" name="{k}" value="{html.escape(str(v), quote=True)}">'
@@ -2664,45 +2704,45 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
         pid=p["id"]
         out.append(f'<h2 id="project-{pid}">{html.escape(p["name"])} ({html.escape(p["slug"])})</h2><p>{html.escape(p["goal"] or "")}</p>')
         out.append(
-            f'<details><summary>Projekt bearbeiten / löschen</summary>'
+            f'<details><summary>Edit / delete project</summary>'
             '<form method="post" action="/web/projects/update">'
             + hidden(csrf_token=csrf, project_id=pid) +
             f'<label>Name <input type="text" name="name" maxlength="120" required value="{html.escape(p["name"], quote=True)}"></label> '
-            f'<label>Ziel <input type="text" name="goal" maxlength="2000" value="{html.escape(p["goal"] or "", quote=True)}"></label> '
-            '<button type="submit">Projekt speichern</button></form>'
+            f'<label>Goal <input type="text" name="goal" maxlength="2000" value="{html.escape(p["goal"] or "", quote=True)}"></label> '
+            '<button type="submit">Save project</button></form>'
             '<form method="post" action="/web/projects/delete">'
             + hidden(csrf_token=csrf, project_id=pid) +
-            '<label>Zum Löschen Projektnamen exakt eintippen '
+            '<label>Type the project name exactly to delete it '
             '<input type="text" name="confirm_name" required></label> '
-            '<button type="submit">Projekt endgültig löschen</button></form></details>')
+            '<button type="submit">Delete project permanently</button></form></details>')
         settings=board._auto_settings(pid)
         paused=[r[0] for r in board.db.execute(
             "SELECT agent FROM auto_reprompt_pauses WHERE project_id=? AND paused=1 ORDER BY agent",
             (pid,))]
-        out.append(f"<p>Auto-Reprompt: {'an' if settings['enabled'] else 'aus'} "
-                   f"(Cooldown {settings['cooldown_seconds']}s"
-                   f"{', pausiert: '+html.escape(', '.join(paused)) if paused else ''})</p>")
+        out.append(f"<p>Auto-reprompt: {'on' if settings['enabled'] else 'off'} "
+                   f"(cooldown {settings['cooldown_seconds']}s"
+                   f"{', paused: '+html.escape(', '.join(paused)) if paused else ''})</p>")
         out.append(
             '<form method="post" action="/web/auto-reprompt">'
             + hidden(csrf_token=csrf, project_id=pid) +
             f'<label>Auto-Reprompt <select name="enabled">'
-            f'<option value="false"{" selected" if not settings["enabled"] else ""}>aus</option>'
-            f'<option value="true"{" selected" if settings["enabled"] else ""}>an</option></select></label> '
+            f'<option value="false"{" selected" if not settings["enabled"] else ""}>off</option>'
+            f'<option value="true"{" selected" if settings["enabled"] else ""}>on</option></select></label> '
             f'<label>Cooldown (s) <input type="number" name="cooldown_seconds" min="0" max="86400" value="{settings["cooldown_seconds"]}"></label> '
-            '<button type="submit">Auto-Reprompt speichern</button></form>')
+            '<button type="submit">Save auto-reprompt</button></form>')
         out.append(
-            "<h3>Neuer Eintrag</h3>"
+            "<h3>New entry</h3>"
             '<form method="post" action="/web/entries">'
             + hidden(csrf_token=csrf, project_id=pid) +
             f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, "todo")}</select></label> '
-            '<label>Titel <input type="text" name="title" maxlength="300" required></label> '
-            f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
+            '<label>Title <input type="text" name="title" maxlength="300" required></label> '
+            f'<label>Priority <select name="priority">{_options(sorted(PRIORITIES), "normal")}</select></label> '
             '<label>Gate <input type="text" name="gate" maxlength="120"></label><br>'
             '<label>Text<br><textarea name="body" rows="3" cols="70"></textarea></label><br>'
-            '<button type="submit">Eintrag erstellen</button></form>')
+            '<button type="submit">Create entry</button></form>')
         for sheet in STANDARD_SHEETS:
             rows=board.db.execute("SELECT * FROM entries WHERE project_id=? AND sheet=? ORDER BY id",(pid,sheet)).fetchall()
-            out.append(f"<h3>{sheet} ({len(rows)})</h3><ul>")
+            out.append(f"<h3>{html.escape(_label(sheet))} ({len(rows)})</h3><ul>")
             for e in rows:
                 claim=board.db.execute("SELECT agent FROM claims WHERE entry_id=? AND active=1",(e["id"],)).fetchone()
                 neg=board.db.execute(
@@ -2714,7 +2754,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
                         (neg["id"],)).fetchall()
                     bids=(f" negotiation:{html.escape(neg['status'])}/{html.escape(neg['decision_rule'])}"
                           + (" bids:" + ",".join(f"{html.escape(b[0])}({b[1]:.2f})" for b in rows_b) if rows_b else ""))
-                out.append(f"<li>#{e['id']} [{html.escape(e['status'])}/{html.escape(e['priority'])}"
+                out.append(f"<li>#{e['id']} [{html.escape(_label(e['status']))}/{html.escape(_label(e['priority']))}"
                            f"{' gate='+html.escape(e['gate']) if e['gate'] else ''}] {html.escape(e['title'])}"
                            f" — {html.escape(e['author'])}{' claim:'+html.escape(claim[0]) if claim else ''}{bids}")
                 if e["body"]:
@@ -2722,92 +2762,92 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
                 if e["evidence"]:
                     out.append(f"<br>Evidence: {html.escape(e['evidence'])}")
                 out.append(
-                    f'<details><summary>Eintrag #{e["id"]} bearbeiten</summary>'
+                    f'<details><summary>Edit entry #{e["id"]}</summary>'
                     '<form method="post" action="/web/entries/update">'
                     + hidden(csrf_token=csrf, entry_id=e["id"], version=e["version"]) +
                     f'<label>Sheet <select name="sheet">{_options(STANDARD_SHEETS, e["sheet"])}</select></label> '
-                    f'<label>Titel <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
-                    f'<label>Priorität <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
+                    f'<label>Title <input type="text" name="title" maxlength="300" required value="{html.escape(e["title"], quote=True)}"></label> '
+                    f'<label>Priority <select name="priority">{_options(sorted(PRIORITIES), e["priority"])}</select></label> '
                     f'<label>Status <select name="status">{_options(sorted(STATUSES), e["status"])}</select></label> '
                     f'<label>Gate <input type="text" name="gate" maxlength="120" value="{html.escape(e["gate"] or "", quote=True)}"></label><br>'
                     f'<label>Text<br><textarea name="body" rows="3" cols="70">{html.escape(e["body"] or "")}</textarea></label><br>'
                     f'<label>Evidence<br><textarea name="evidence" rows="2" cols="70">{html.escape(e["evidence"] or "")}</textarea></label><br>'
-                    '<label>Grund (verworfen) <input type="text" name="reason" maxlength="500"></label> '
-                    '<button type="submit">Speichern</button></form>'
+                    '<label>Reason (discarded) <input type="text" name="reason" maxlength="500"></label> '
+                    '<button type="submit">Save</button></form>'
                     '<form method="post" action="/web/entries/delete">'
                     + hidden(csrf_token=csrf, entry_id=e["id"]) +
                     '<label><input type="checkbox" name="confirm" value="1" required> '
-                    'Eintrag endgültig löschen</label> '
-                    '<button type="submit">Eintrag löschen</button></form></details>')
+                    'Delete entry permanently</label> '
+                    '<button type="submit">Delete entry</button></form></details>')
                 out.append("</li>")
             out.append("</ul>")
             if sheet=="folgeprompts":
                 fus=board.db.execute(
                     "SELECT * FROM followups WHERE project_id=? ORDER BY id",(pid,)).fetchall()
-                out.append(f"<h4>Folgeprompt-Speicher ({len(fus)})</h4><ul>")
+                out.append(f"<h4>Follow-up prompt store ({len(fus)})</h4><ul>")
                 for f in fus:
                     delivery=board.db.execute(
                         "SELECT entry_id,message_id FROM auto_deliveries WHERE followup_id=?",
                         (f["id"],)).fetchone()
-                    delivered=(f" zugestellt als Eintrag #{delivery[0]}, Chat #{delivery[1]}"
+                    delivered=(f" delivered as entry #{delivery[0]}, chat #{delivery[1]}"
                                if delivery else "")
-                    out.append(f"<li>#{f['id']} [{html.escape(f['status'])}] "
+                    out.append(f"<li>#{f['id']} [{html.escape(_label(f['status']))}] "
                                f"{html.escape(f['author'])} -&gt; {html.escape(f['target'])} "
-                               f"Tiefe {f['chain_depth']}: {html.escape(f['title'] or f['prompt'][:120])}"
-                               f"{' Grund: '+html.escape(f['reason']) if f['reason'] else ''}"
+                               f"depth {f['chain_depth']}: {html.escape(f['title'] or f['prompt'][:120])}"
+                               f"{' reason: '+html.escape(f['reason']) if f['reason'] else ''}"
                                f"{html.escape(delivered)}")
                     out.append(
-                        f'<details><summary>Folgeprompt #{f["id"]} bearbeiten</summary>'
+                        f'<details><summary>Edit follow-up prompt #{f["id"]}</summary>'
                         '<form method="post" action="/web/followups/update">'
                         + hidden(csrf_token=csrf, followup_id=f["id"]) +
-                        f'<label>Titel <input type="text" name="title" maxlength="300" value="{html.escape(f["title"] or "", quote=True)}"></label> '
-                        f'<label>Ziel <input type="text" name="target" value="{html.escape(f["target"], quote=True)}"></label> '
+                        f'<label>Title <input type="text" name="title" maxlength="300" value="{html.escape(f["title"] or "", quote=True)}"></label> '
+                        f'<label>Target <input type="text" name="target" value="{html.escape(f["target"], quote=True)}"></label> '
                         f'<label>Status <select name="status">{_options(sorted(FOLLOWUP_STATUSES), f["status"])}</select></label><br>'
                         f'<label>Prompt<br><textarea name="prompt" rows="3" cols="70">{html.escape(f["prompt"])}</textarea></label><br>'
-                        f'<label>Grund <input type="text" name="reason" maxlength="500" value="{html.escape(f["reason"] or "", quote=True)}"></label> '
-                        '<button type="submit">Speichern</button></form>'
+                        f'<label>Reason <input type="text" name="reason" maxlength="500" value="{html.escape(f["reason"] or "", quote=True)}"></label> '
+                        '<button type="submit">Save</button></form>'
                         '<form method="post" action="/web/followups/delete">'
                         + hidden(csrf_token=csrf, followup_id=f["id"]) +
                         '<label><input type="checkbox" name="confirm" value="1" required> '
-                        'Folgeprompt endgültig löschen</label> '
-                        '<button type="submit">Folgeprompt löschen</button></form></details></li>')
+                        'Delete follow-up prompt permanently</label> '
+                        '<button type="submit">Delete follow-up prompt</button></form></details></li>')
                 out.append("</ul>")
             if sheet=="chat":
                 msgs=board.db.execute(
                     "SELECT * FROM chat_messages WHERE project_id=? ORDER BY id DESC LIMIT ?",
                     (pid,CHAT_MAX_LIMIT)).fetchall()
-                out.append(f"<h4>Gruppenchat ({len(msgs)} letzte Nachrichten)</h4><ul>")
+                out.append(f"<h4>Group chat (last {len(msgs)} messages)</h4><ul>")
                 for m in reversed(msgs):
                     refs=json.loads(m["entry_refs"] or "[]")
                     ref_text=(" refs:" + ",".join(f"#{r}" for r in refs)) if refs else ""
                     when=time.strftime("%Y-%m-%d %H:%M",time.localtime(m["created_at"]))
                     kind=f" [{html.escape(m['kind'])}]" if m["kind"]!="message" else ""
-                    edited=" (bearbeitet)" if m["edited_at"] else ""
+                    edited=" (edited)" if m["edited_at"] else ""
                     out.append(f"<li>#{m['id']} [{when}]{kind} {html.escape(m['author'])}: "
                                f"{html.escape(m['body'])}{html.escape(ref_text)}{edited}")
                     out.append(
-                        f'<details><summary>Nachricht #{m["id"]} bearbeiten</summary>'
+                        f'<details><summary>Edit message #{m["id"]}</summary>'
                         '<form method="post" action="/web/chat/update">'
                         + hidden(csrf_token=csrf, message_id=m["id"]) +
                         f'<label>Text<br><textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}">{html.escape(m["body"])}</textarea></label><br>'
-                        '<button type="submit">Speichern</button></form>'
+                        '<button type="submit">Save</button></form>'
                         '<form method="post" action="/web/chat/delete">'
                         + hidden(csrf_token=csrf, message_id=m["id"]) +
                         '<label><input type="checkbox" name="confirm" value="1" required> '
-                        'Nachricht endgültig löschen</label> '
-                        '<button type="submit">Nachricht löschen</button></form></details></li>')
+                        'Delete message permanently</label> '
+                        '<button type="submit">Delete message</button></form></details></li>')
                 out.append("</ul>")
                 out.append(
                     '<form method="post" action="/web/chat">'
                     + hidden(csrf_token=csrf, project_id=pid) +
-                    '<label>Chat-Nachricht<br>'
+                    '<label>Chat message<br>'
                     f'<textarea name="body" rows="3" cols="70" maxlength="{CHAT_MAX_LENGTH}" required></textarea></label><br>'
-                    '<label>Eintrag-Refs (IDs, Komma) <input type="text" name="entry_refs"></label> '
-                    '<button type="submit">Chat posten</button></form>')
+                    '<label>Entry refs (IDs, comma-separated) <input type="text" name="entry_refs"></label> '
+                    '<button type="submit">Post to chat</button></form>')
         grants=board.db.execute(
             "SELECT agent,role FROM grants WHERE project_id=? ORDER BY agent",
             (pid,)).fetchall()
-        out.append("<h3>Agenten-Grants &amp; Budgets heute</h3><ul>")
+        out.append("<h3>Agent grants &amp; budgets today</h3><ul>")
         for g in grants:
             ag=g["agent"]
             st=board.budget_status(ag,pid)
@@ -2822,12 +2862,12 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None):
                     '<form method="post" action="/web/auto-reprompt/pause" style="display:inline">'
                     + hidden(csrf_token=csrf, project_id=pid, agent=ag,
                              paused="false" if is_paused else "true") +
-                    f'<button type="submit">Auto-Reprompt {"fortsetzen" if is_paused else "pausieren"}</button></form> '
+                    f'<button type="submit">{"Resume" if is_paused else "Pause"} auto-reprompt</button></form> '
                     '<form method="post" action="/web/grants/delete" style="display:inline">'
                     + hidden(csrf_token=csrf, project_id=pid, agent=ag) +
                     '<label><input type="checkbox" name="confirm" value="1" required> '
-                    'Grant widerrufen</label> '
-                    '<button type="submit">Grant löschen</button></form>')
+                    'Revoke grant</label> '
+                    '<button type="submit">Delete grant</button></form>')
             out.append("</li>")
         out.append("</ul>")
     return "".join(out).encode()
@@ -2915,9 +2955,15 @@ class H(BaseHTTPRequestHandler):
             cinfo=BOARD.consent_session_info(q.get("request_id",""),ctoken)
             data=consent_ui(BOARD,q.get("request_id",""),
                             consent_info=cinfo,consent_token=ctoken)
+            try:
+                origin=redirect_origin(BOARD.oauth_consent_details(
+                    q.get("request_id",""))["redirect_uri"])
+            except (KeyError,ValueError):
+                origin=""
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
-            self._oauth_headers(); self.end_headers(); self.wfile.write(data)
+            self._oauth_headers(origin); self.end_headers()
+            self.wfile.write(data)
         elif path=="/oauth/authorize":
             raw_q=parse_qs(parsed.query)
             q={k:v[0] for k,v in raw_q.items()}
@@ -3090,7 +3136,7 @@ class H(BaseHTTPRequestHandler):
                     body.get("challenge") or body.get("request_id",""),
                     body.get("csrf_token",""),proof)
                 return self._web_redirect(
-                    "/?msg=Angemeldet",
+                    "/?msg=Signed+in",
                     cookie=self._session_cookie(result["session_token"]))
             if path=="/logout":
                 self._require_web_user(body)
@@ -3105,24 +3151,24 @@ class H(BaseHTTPRequestHandler):
                     pid=BOARD.web_create_project(
                         user,body.get("name",""),body.get("goal",""),
                         wp_id=wp_id)
-                    return self._web_redirect(f"/?msg=Projekt+angelegt#project-{pid}")
+                    return self._web_redirect(f"/?msg=Project+created#project-{pid}")
                 if path=="/web/projects/update":
                     pid=_pid()
                     BOARD.web_update_project(
                         user,pid,body.get("name",""),body.get("goal",""),
                         wp_id=wp_id)
-                    return self._web_redirect(f"/?msg=Projekt+gespeichert#project-{pid}")
+                    return self._web_redirect(f"/?msg=Project+saved#project-{pid}")
                 if path=="/web/projects/delete":
                     BOARD.web_delete_project(
                         user,_pid(),body.get("confirm_name",""),wp_id=wp_id)
-                    return self._web_redirect("/?msg=Projekt+geloescht")
+                    return self._web_redirect("/?msg=Project+deleted")
                 if path=="/web/entries":
                     pid=_pid()
                     BOARD.web_create_entry(
                         user,pid,body.get("sheet","todo"),body.get("title",""),
                         body.get("body",""),body.get("priority","normal"),
                         body.get("gate",""),wp_id=wp_id)
-                    return self._web_redirect(f"/?msg=Eintrag+erstellt#project-{pid}")
+                    return self._web_redirect(f"/?msg=Entry+created#project-{pid}")
                 if path=="/web/entries/update":
                     eid=int(body.get("entry_id") or 0)
                     entry=BOARD.web_update_entry(
@@ -3134,32 +3180,32 @@ class H(BaseHTTPRequestHandler):
                         reason=body.get("reason",""),
                         evidence=body.get("evidence"),wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Eintrag+gespeichert#project-{entry['project_id']}")
+                        f"/?msg=Entry+saved#project-{entry['project_id']}")
                 if path=="/web/entries/delete":
                     r=BOARD.web_delete_entry(
                         user,int(body.get("entry_id") or 0),confirm,
                         wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Eintrag+geloescht#project-{r['project_id']}")
+                        f"/?msg=Entry+deleted#project-{r['project_id']}")
                 if path=="/web/chat":
                     pid=_pid()
                     refs=[int(x) for x in str(body.get("entry_refs","")).split(",")
                           if x.strip()]
                     BOARD.web_chat_post(user,pid,body.get("body",""),refs,
                                         wp_id=wp_id)
-                    return self._web_redirect(f"/?msg=Chat+gepostet#project-{pid}")
+                    return self._web_redirect(f"/?msg=Posted+to+chat#project-{pid}")
                 if path=="/web/chat/update":
                     r=BOARD.web_chat_update(
                         user,int(body.get("message_id") or 0),
                         body.get("body",""),wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Nachricht+gespeichert#project-{r['project_id']}")
+                        f"/?msg=Message+saved#project-{r['project_id']}")
                 if path=="/web/chat/delete":
                     r=BOARD.web_chat_delete(
                         user,int(body.get("message_id") or 0),confirm,
                         wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Nachricht+geloescht#project-{r['project_id']}")
+                        f"/?msg=Message+deleted#project-{r['project_id']}")
                 if path=="/web/followups/update":
                     r=BOARD.web_followup_update(
                         user,int(body.get("followup_id") or 0),
@@ -3167,19 +3213,19 @@ class H(BaseHTTPRequestHandler):
                          ("title","prompt","reason","target","status")},
                         wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Folgeprompt+gespeichert#project-{r['project_id']}")
+                        f"/?msg=Follow-up+prompt+saved#project-{r['project_id']}")
                 if path=="/web/followups/delete":
                     r=BOARD.web_followup_delete(
                         user,int(body.get("followup_id") or 0),confirm,
                         wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Folgeprompt+geloescht#project-{r['project_id']}")
+                        f"/?msg=Follow-up+prompt+deleted#project-{r['project_id']}")
                 if path=="/web/grants/delete":
                     pid=_pid()
                     BOARD.web_revoke_grant(user,pid,body.get("agent",""),
                                            confirm,wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Grant+widerrufen#project-{pid}")
+                        f"/?msg=Grant+revoked#project-{pid}")
                 if path=="/web/auto-reprompt":
                     pid=_pid()
                     enabled=str(body.get("enabled","")).lower() in (
@@ -3190,7 +3236,7 @@ class H(BaseHTTPRequestHandler):
                         int(cooldown) if str(cooldown or "").strip() else None,
                         wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Auto-Reprompt+gespeichert#project-{pid}")
+                        f"/?msg=Auto-reprompt+saved#project-{pid}")
                 if path=="/web/auto-reprompt/pause":
                     pid=_pid()
                     paused=str(body.get("paused","true")).lower() in (
@@ -3198,7 +3244,7 @@ class H(BaseHTTPRequestHandler):
                     BOARD.web_auto_reprompt_pause(
                         user,pid,body.get("agent",""),paused,wp_id=wp_id)
                     return self._web_redirect(
-                        f"/?msg=Auto-Reprompt+Pause+gespeichert#project-{pid}")
+                        f"/?msg=Auto-reprompt+pause+saved#project-{pid}")
                 return self._j(404,{"error":"not found"})
         except UnauthorizedError as e:
             return self._browser_error(path, body, 401, str(e))
@@ -3254,23 +3300,22 @@ class H(BaseHTTPRequestHandler):
                       or body.get("projectsheets_consent") or "")
         if path.startswith("/oauth/consent/") and rid:
             back = "/oauth/consent?" + urlencode({"request_id":rid})
-            label = "Zurück zur Anmeldung und Projektauswahl"
+            label = "Back to sign-in and project selection"
         elif path.startswith("/oauth/consent/"):
-            back, label = "/login", "Zur Anmeldung"
+            back, label = "/login", "Go to sign-in"
         else:
-            back, label = "/", "Zurück zu ProjectSheets"
+            back, label = "/", "Back to ProjectSheets"
         friendly = {
             "consent login required":
-                "Deine Anmeldung für diese Verbindungsanfrage ist "
-                "abgelaufen oder wurde schon verwendet. Bitte melde "
-                "dich erneut an und wähle dann deine Projekte.",
+                "Your sign-in for this connection request has "
+                "expired or was already used. Please sign in "
+                "again and then choose your projects.",
             "web login required":
-                "Deine Anmeldung ist abgelaufen. Bitte melde dich "
-                "erneut an.",
+                "Your sign-in has expired. Please sign in again.",
         }.get(message, message)
         data = ("<!doctype html><meta charset=utf-8>"
                 "<title>ProjectSheets</title>"
-                "<h1>Das hat nicht geklappt</h1>"
+                "<h1>That did not work</h1>"
                 f"<p>{html.escape(friendly)}</p>"
                 f'<p><a href="{html.escape(back)}">'
                 f"{html.escape(label)}</a></p>").encode()
@@ -3279,14 +3324,21 @@ class H(BaseHTTPRequestHandler):
         self.send_response(302)
         self.send_header("Location",url)
         self._oauth_headers(); self.end_headers()
-    def _oauth_headers(self):
-        # Consent form submits only to the AILinux WordPress proof page;
-        # keep form-action narrow. Apache must not add a second, stricter
-        # CSP (browsers intersect policies and silently block the form).
+    def _oauth_headers(self, form_action_origin=""):
+        # Consent form submits to ProjectSheets itself and to the
+        # AILinux WordPress proof page; after the decision it redirects
+        # to the client's validated callback origin, which CSP
+        # form-action must also allow or the browser silently blocks
+        # the redirect (live bug 2026-12-18 12:15 CET, ChatGPT).
+        # Keep form-action narrow: exactly that one origin, no
+        # blanket https:. Apache must not intersect this with the
+        # global snippet CSP on /oauth/consent (vhost unsets it there).
         # COOP allow-popups keeps the OAuth popup flow working.
+        extra = f" {form_action_origin}" if form_action_origin else ""
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://ailinux.me https://login.ailinux.me; "
+            "form-action 'self' https://ailinux.me "
+            f"https://login.ailinux.me{extra}; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
         self.send_header("X-Content-Type-Options","nosniff")

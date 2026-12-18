@@ -57,7 +57,7 @@ class Slice13Board(unittest.TestCase):
         self.assertNotIn("Alpha", page)
         self.assertNotIn("BetaSecret", page)
         self.assertNotIn("projectsheets_projects", page)
-        self.assertIn("Erst mit deinem AILinux-Konto anmelden", page)
+        self.assertIn("Sign in with your AILinux account first", page)
         d = self.b.oauth_consent_details(req["request_id"])
         self.assertEqual([], d["available_projects"])
         self.assertEqual([], d["projects"])

@@ -47,7 +47,7 @@ class Slice8Board(unittest.TestCase):
         self.assertEqual([], d["projects"])
         page = consent_ui(self.b, req["request_id"]).decode()
         # slice13: login first, no project list/selection pre-auth
-        self.assertIn("Erst mit deinem AILinux-Konto anmelden", page)
+        self.assertIn("Sign in with your AILinux account first", page)
         self.assertNotIn("projectsheets_new_project", page)
         self.assertNotIn('type="password"', page)
 

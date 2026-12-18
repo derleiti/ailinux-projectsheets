@@ -96,7 +96,7 @@ class Slice3Chat(unittest.TestCase):
             self.assertIn(name,TOOLS)
         self.b.chat_post("nova",self.pid,"<script>alert(1)</script> Status",[self.eid])
         page=web_ui(self.b,user='markus').decode()
-        self.assertIn("Gruppenchat",page)
+        self.assertIn("Group chat",page)
         self.assertIn("&lt;script&gt;",page)
         self.assertNotIn("<script>alert",page)
         self.assertIn(f"refs:#{self.eid}",page)

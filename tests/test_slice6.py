@@ -124,7 +124,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
         self.assertIn("nova-oauth", page)
         self.assertIn("&lt;b&gt;Nova&lt;/b&gt;", page)
         self.assertNotIn('type="password"', page)
-        self.assertIn("Über login.ailinux.me anmelden", page)  # decision after WP login
+        self.assertIn("Sign in via login.ailinux.me", page)  # decision after WP login
         self.assertIn("csrf_token", page)
         # wrong proof rejected, no code
         with self.assertRaises(PermissionError):
@@ -148,7 +148,7 @@ class Slice6OAuthSchedulerSystem(unittest.TestCase):
             RESOURCE_URL, pkce("v" * 50), "S256", "s", "agent-x", [pid])
         page = consent_ui(b, req["request_id"]).decode()
         self.assertIn("disabled", page)
-        self.assertIn("noch nicht konfiguriert", page)
+        self.assertIn("not configured yet", page)
         with self.assertRaises(PermissionError):
             b.oauth_approve_with_proof(
                 req["request_id"], {"wordpress_user": "markus", "mock": True})

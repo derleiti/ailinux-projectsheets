@@ -28,8 +28,8 @@ class Slice12Board(unittest.TestCase):
         page = login_ui(self.b).decode()
         self.assertIn("https://login.ailinux.me/?redirect=", page)
         self.assertIn("tab=register", page)
-        self.assertIn("AILinux-Konto erstellen", page)
-        self.assertIn("Direkt über WordPress (Fallback)", page)
+        self.assertIn("Create an AILinux account", page)
+        self.assertIn("Directly via WordPress (fallback)", page)
         self.assertNotIn('type="password"', page)
         # redirect target is exactly the WP proof URL, challenge-bound
         href = page.split('href="https://login.ailinux.me/?', 1)[1].split('"', 1)[0]

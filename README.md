@@ -123,7 +123,7 @@ Draft follow-ups do not queue anything; only approved ones do.
 
 Approvals: an agent requests a binding, expiring (default 48h, max
 7 days) owner decision on one exact action (`merge`, `deploy`,
-`release`, `delete`, `cost`, `external_message`, `shell`, `other`)
+`release`, `delete`, `cost`, `external_message`, `shell`, `other`, `gate_close`)
 via `board_request_approval` with summary, why, consequence of "no",
 exact scope (head SHA required for merge/deploy/release) and
 evidence links. The Approvals tab (counter badge) and the Overview
@@ -136,7 +136,15 @@ request. Approved is not done: the requesting agent reports
 `board_report_approval_result`; a head-SHA mismatch is rejected and
 flagged, never silently completed. Expired approvals can neither be
 decided nor reported completed. Request, decision and result are
-audit-logged; no automatic execution. Gates stay as they are.
+audit-logged; no automatic execution. One bound exception: a
+`gate_close` approval names the exact open gate entry IDs in
+`gate_entry_ids` (shown on the approval card); after owner
+approval only the requesting agent may execute it once via
+`board_close_gate_entries` with evidence, closing exactly those
+gates all-or-nothing and completing the approval. Generic
+`board_set_status` on gates stays owner-only, no other approval
+type closes gates, and a plain result report cannot complete a
+`gate_close` approval.
 
 Linked provenance: MCP instructions require every order/decision/result
 to hang off one todo/status entry anchor. Follow-up prompts and

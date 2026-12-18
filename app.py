@@ -112,7 +112,12 @@ MCP_INSTRUCTIONS = (
     "need an approved, unexpired approval linked to the entry. After "
     "acting, report the approval result with evidence and write the "
     "outcome back to the same entry/chat refs so the next agent can "
-    "trace order -> decision -> execution -> evidence.")
+    "trace order -> decision -> execution -> evidence. Gate entries "
+    "close only by the owner, or by the requesting agent under an "
+    "approved, unexpired gate_close approval naming the exact gate "
+    "entry IDs in gate_entry_ids, executed once via "
+    "board_close_gate_entries with evidence; no other approval type "
+    "closes gates.")
 
 STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
 STATUSES = {"offen","in_queue","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
@@ -132,7 +137,8 @@ FOLLOWUP_DEDUP_WINDOW = 60*60
 # exact action. Agents request and report results via MCP; only the
 # human owner decides in the web UI. No automatic execution.
 APPROVAL_ACTION_TYPES = {"merge","deploy","release","delete","cost",
-                         "external_message","shell","other"}
+                         "external_message","shell","other","gate_close"}
+APPROVAL_GATE_CLOSE_MAX = 50  # exact gate entry IDs per approval
 APPROVAL_STATUSES = {"pending","approved","rejected",
                      "changes_requested","expired","completed","failed"}
 APPROVAL_DEFAULT_TTL = 48*3600
@@ -373,6 +379,7 @@ class Board:
           decided_by TEXT DEFAULT '', decision_comment TEXT DEFAULT '',
           decided_at REAL, completion_evidence TEXT DEFAULT '',
           result_head_sha TEXT DEFAULT '', flagged TEXT DEFAULT '',
+          gate_entry_ids TEXT DEFAULT '[]',
           created_at REAL, updated_at REAL);
         CREATE INDEX IF NOT EXISTS approval_project
           ON approvals(project_id,status,id);
@@ -436,7 +443,9 @@ class Board:
                                "TEXT DEFAULT ''"),
                               ("entries","assigned_at","REAL"),
                               ("entries","assigned_source",
-                               "TEXT DEFAULT ''")):
+                               "TEXT DEFAULT ''"),
+                              ("approvals","gate_entry_ids",
+                               "TEXT DEFAULT '[]'")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -1290,6 +1299,12 @@ class Board:
             d["evidence_links"]=json.loads(d.get("evidence_links") or "[]")
         except (TypeError,ValueError):
             d["evidence_links"]=[]
+        try:
+            ids=json.loads(d.get("gate_entry_ids") or "[]")
+            d["gate_entry_ids"]=[int(i) for i in ids] \
+                if isinstance(ids,list) else []
+        except (TypeError,ValueError):
+            d["gate_entry_ids"]=[]
         return d
     def expire_approvals(self, now=None):
         """Pending/approved approvals past expiry -> expired. An expired
@@ -1315,7 +1330,8 @@ class Board:
     def request_approval(self, agent, pid, action_type, summary, why="",
                          consequence_no="", scope="", head_sha="",
                          evidence_links=None, entry_ref=None,
-                         expires_at=None, connection_id="", now=None):
+                         expires_at=None, connection_id="", now=None,
+                         gate_entry_ids=None):
         self._require_ack(agent,pid)
         if action_type not in APPROVAL_ACTION_TYPES:
             raise ValueError(f"unknown approval action_type {action_type}")
@@ -1341,6 +1357,8 @@ class Board:
             if len(link)>500 or len(links)>=10:
                 raise ValueError("approval evidence_links: max 10 links, 500 chars each")
             links.append(link)
+        gate_ids=self._validate_gate_close_ids(
+            pid,action_type,gate_entry_ids,head_sha)
         self._check_secret(summary,why,consequence_no,scope,head_sha,*links)
         if entry_ref is not None:
             row=self.db.execute("SELECT project_id FROM entries WHERE id=?",
@@ -1364,22 +1382,155 @@ class Board:
             cur=self.db.execute(
                 "INSERT INTO approvals(project_id,entry_ref,requesting_agent,"
                 "connection_id,action_type,summary,why,consequence_no,scope,"
-                "head_sha,evidence_links,status,expires_at,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                "head_sha,evidence_links,status,expires_at,created_at,"
+                "updated_at,gate_entry_ids) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
                 (pid,entry_ref,agent,connection_id,action_type,summary,why,
                  consequence_no,scope,head_sha,json.dumps(links),
-                 expires_at,now,now))
+                 expires_at,now,now,json.dumps(gate_ids)))
             aid=cur.lastrowid; self._budget_record(agent,pid,"write")
             self._system_message(pid,"approval",
                 f"Approval #{aid} angefragt von {agent}: {action_type} "
                 f"'{summary}' Scope: {scope}"
-                f"{' Head: '+head_sha if head_sha else ''}. "
+                f"{' Head: '+head_sha if head_sha else ''}"
+                f"{' Gate entries: '+','.join('#'+str(i) for i in gate_ids) if gate_ids else ''}. "
                 "Nur der Owner entscheidet in der Web-UI; kein MCP-Tool "
                 "kann freigeben.",[entry_ref] if entry_ref else [],now=now)
             self._audit(agent,"approval_request",pid,entry_ref,
-                        f"approval={aid} action={action_type} scope={scope[:160]}")
+                        f"approval={aid} action={action_type} "
+                        f"gates={gate_ids} scope={scope[:160]}")
             self._bump(); self.db.commit()
         return self.get_approval(agent,aid)
+    def _validate_gate_close_ids(self,pid,action_type,gate_entry_ids,
+                                 head_sha=""):
+        """Exact gate IDs for a gate_close approval; [] otherwise.
+
+        Only gate_close may carry IDs, and every named entry must be
+        an open gate entry of this project at request time (checked
+        again atomically at execution)."""
+        if gate_entry_ids is None:
+            gate_ids=[]
+        elif isinstance(gate_entry_ids,(list,tuple)):
+            gate_ids=list(gate_entry_ids)
+        else:
+            raise ValueError("gate_entry_ids must be a list of entry IDs")
+        if action_type!="gate_close":
+            if gate_ids:
+                raise ValueError(
+                    "gate_entry_ids only allowed for action_type gate_close")
+            return []
+        if head_sha:
+            raise ValueError("gate_close approval takes no head_sha")
+        if not gate_ids:
+            raise ValueError(
+                "gate_close approval requires gate_entry_ids: the exact "
+                "gate entry IDs the owner is asked to let you close")
+        if len(gate_ids)>APPROVAL_GATE_CLOSE_MAX:
+            raise ValueError(
+                f"gate_close approval max {APPROVAL_GATE_CLOSE_MAX} gate entries")
+        seen=set()
+        for eid in gate_ids:
+            if isinstance(eid,bool) or not isinstance(eid,int) or eid<=0:
+                raise ValueError("gate_entry_ids must be positive integers")
+            if eid in seen:
+                raise ValueError(f"duplicate gate entry id {eid}")
+            seen.add(eid)
+            row=self.db.execute(
+                "SELECT project_id,gate,status FROM entries WHERE id=?",
+                (eid,)).fetchone()
+            if not row:
+                raise ValueError(f"gate entry {eid} not found")
+            if row[0]!=pid:
+                raise PermissionError(
+                    f"gate entry {eid} belongs to another project")
+            if not row[1]:
+                raise ValueError(f"entry {eid} is not a gate entry")
+            if row[2] in ("erledigt","verworfen"):
+                raise ValueError(f"gate entry {eid} is already {row[2]}")
+        return gate_ids
+    def close_gate_entries_with_approval(self,agent,aid,evidence,
+                                         now=None):
+        """Execute an approved gate_close approval exactly once.
+
+        Only the requesting agent, only the gate entry IDs named in
+        the approval, all-or-nothing: if any named gate is no longer
+        an open gate of the project, nothing closes and the approval
+        is flagged. Success consumes the approval (completed with
+        the same evidence); replay is impossible."""
+        a=self._approval(aid); pid=a["project_id"]
+        self._require_ack(agent,pid)
+        if not evidence or not str(evidence).strip():
+            raise ValueError("gate_close execution requires evidence")
+        evidence=str(evidence).strip(); self._check_secret(evidence)
+        if a["action_type"]!="gate_close":
+            raise ValueError(
+                "only a gate_close approval closes gate entries; "
+                "other approvals never close gates")
+        if agent!=a["requesting_agent"]:
+            raise PermissionError(
+                "only the requesting agent executes its gate_close approval")
+        now=time.time() if now is None else now
+        self.expire_approvals(now); a=self._approval(aid)
+        if a["status"]=="expired":
+            raise ValueError("approval expired: gates stay open, re-ask")
+        if a["status"]!="approved":
+            raise ValueError(f"approval is {a['status']}, not approved")
+        gate_ids=self._approval_dict(a)["gate_entry_ids"]
+        self._budget_check(agent,pid,"write")
+        with self.lock:
+            a=self._approval(aid)
+            if a["status"]!="approved" or a["requesting_agent"]!=agent:
+                raise ValueError("approval changed concurrently; re-check")
+            rows={}
+            for eid in gate_ids:
+                row=self.db.execute(
+                    "SELECT * FROM entries WHERE id=?",(eid,)).fetchone()
+                if (not row or row["project_id"]!=pid or not row["gate"]
+                        or row["status"] in ("erledigt","verworfen")):
+                    flag=(f"gate_close_aborted: entry {eid} is no longer "
+                          "an open gate of this project; nothing closed")
+                    self.db.execute(
+                        "UPDATE approvals SET flagged=?,updated_at=? "
+                        "WHERE id=?",(flag,now,aid))
+                    self._audit(agent,"approval_gate_close_rejected",pid,
+                                a["entry_ref"],f"approval={aid} {flag}")
+                    self._bump(); self.db.commit()
+                    raise ValueError(flag+"; approval stays approved but "
+                                     "flagged, request a new approval")
+                rows[eid]=row
+            for eid in gate_ids:
+                e=rows[eid]
+                note=(f"Closed via approval #{aid} (owner-approved "
+                      f"gate_close): {evidence}")
+                new_evidence=(e["evidence"]+"\n"+note).strip() \
+                    if e["evidence"] else note
+                self.db.execute(
+                    "UPDATE entries SET status='erledigt',evidence=?,"
+                    "version=version+1,updated_at=? WHERE id=?",
+                    (new_evidence,now,eid))
+                self.db.execute(
+                    "UPDATE claims SET active=0 WHERE entry_id=? "
+                    "AND active=1",(eid,))
+                self._audit(agent,"status_erledigt",pid,eid,
+                            f"approval={aid} gate_close gate={e['gate']}")
+            self.db.execute(
+                "UPDATE approvals SET status='completed',"
+                "completion_evidence=?,flagged='',updated_at=? WHERE id=?",
+                (evidence,now,aid))
+            self._budget_record(agent,pid,"write")
+            self._system_message(pid,"approval",
+                f"Approval #{aid} (gate_close) ausgeführt von {agent}: "
+                f"Gate-Einträge {','.join('#'+str(i) for i in gate_ids)} "
+                f"geschlossen (erledigt). Evidence: {evidence[:300]}",
+                gate_ids,now=now)
+            self._audit(agent,"approval_gate_close",pid,a["entry_ref"],
+                        f"approval={aid} gates={gate_ids} "
+                        f"{evidence[:200]}")
+            self._audit(agent,"approval_result",pid,a["entry_ref"],
+                        f"approval={aid} result=completed gate_close")
+            self._bump(); self.db.commit()
+        return {"approval":self.get_approval(agent,aid),
+                "closed_entry_ids":gate_ids}
     def list_approvals(self, agent, pid, status=None, limit=100):
         self._require(agent,pid)
         if status is not None and status not in APPROVAL_STATUSES:
@@ -1414,6 +1565,11 @@ class Board:
             raise ValueError("approval expired: cannot be reported completed, re-ask")
         if a["status"]!="approved":
             raise ValueError(f"approval is {a['status']}, not approved")
+        if a["action_type"]=="gate_close" and result=="completed":
+            raise ValueError(
+                "gate_close completes only via board_close_gate_entries, "
+                "which closes exactly the named gates; a plain result "
+                "report cannot complete it")
         head_sha=str(head_sha or "").strip().lower()
         if a["head_sha"] and head_sha!=a["head_sha"]:
             flag=(f"head_sha_mismatch: approved {a['head_sha']}, "
@@ -3496,7 +3652,9 @@ def tool_dispatch(board, agent, name, x):
          agent,x["project_id"],x["action_type"],x["summary"],x.get("why",""),
          x.get("consequence_no",""),x.get("scope",""),x.get("head_sha",""),
          x.get("evidence_links"),x.get("entry_ref"),x.get("expires_at"),
-         x.get("connection_id","")),
+         x.get("connection_id",""),gate_entry_ids=x.get("gate_entry_ids")),
+     "board_close_gate_entries": lambda: board.close_gate_entries_with_approval(
+         agent,x["approval_id"],x["evidence"]),
      "board_list_approvals": lambda: board.list_approvals(
          agent,x["project_id"],x.get("status"),x.get("limit",100)),
      "board_get_approval": lambda: board.get_approval(agent,x["approval_id"]),
@@ -3554,7 +3712,8 @@ TOOL_SPECS = {
  "source_status": ("Sourcecode mirror status of a granted project: repository, branch, synced commit, README path. Read-only; sync is an owner click in the web UI.", {"project_id":_I}, ["project_id"]),
  "source_tree": ("List one directory level of the synced source mirror (read-only, capped, paginated).", {"project_id":_I,"path":_S,"limit":_I,"offset":_I}, ["project_id"]),
  "source_file": ("Read one text file from the synced source mirror (read-only, size-capped; binary/oversized reported honestly).", {"project_id":_I,"path":_S}, ["project_id","path"]),
- "board_request_approval": ("Request a binding owner approval for one exact action (merge/deploy/release/delete/cost/external_message/shell/other; exact scope, head_sha required for merge/deploy/release, default expiry 48h). No MCP tool can decide it.", {"project_id":_I,"action_type":_S,"summary":_S,"why":_S,"consequence_no":_S,"scope":_S,"head_sha":_S,"evidence_links":_AS,"entry_ref":_I,"expires_at":_N,"connection_id":_S}, ["project_id","action_type","summary","why","scope"]),
+ "board_request_approval": ("Request a binding owner approval for one exact action (merge/deploy/release/delete/cost/external_message/shell/other/gate_close; exact scope, head_sha required for merge/deploy/release, gate_close requires gate_entry_ids with the exact open gate entry IDs, default expiry 48h). No MCP tool can decide it.", {"project_id":_I,"action_type":_S,"summary":_S,"why":_S,"consequence_no":_S,"scope":_S,"head_sha":_S,"evidence_links":_AS,"entry_ref":_I,"expires_at":_N,"connection_id":_S,"gate_entry_ids":_A}, ["project_id","action_type","summary","why","scope"]),
+ "board_close_gate_entries": ("Execute an approved, unexpired gate_close approval once: closes exactly the gate entries named in the approval (requesting agent only, evidence required, all-or-nothing) and completes the approval.", {"approval_id":_I,"evidence":_S}, ["approval_id","evidence"]),
  "board_list_approvals": ("List approvals of a granted project, optionally by status (pending/approved/rejected/changes_requested/expired/completed/failed).", {"project_id":_I,"status":_S,"limit":_I}, ["project_id"]),
  "board_get_approval": ("Get one approval incl. decision and expiry.", {"approval_id":_I}, ["approval_id"]),
  "board_report_approval_result": ("Report an approved action as completed/failed with evidence; head_sha must match the approved head. Approved is not done without this report.", {"approval_id":_I,"evidence":_S,"result":_S,"head_sha":_S}, ["approval_id","evidence"]),
@@ -5012,6 +5171,23 @@ def _approval_cards(board, project_ids, csrf, names, limit=100):
                            f'{html.escape(str(l))}</a>'
                            if str(l).startswith(("https://", "http://"))
                            else html.escape(str(l)) for l in links)
+                       + '</p>')
+        try:
+            gate_ids=json.loads(a["gate_entry_ids"] or "[]") \
+                if "gate_entry_ids" in a.keys() else []
+        except (TypeError,ValueError):
+            gate_ids=[]
+        if gate_ids:
+            titles=[]
+            for eid in gate_ids:
+                row=board.db.execute(
+                    "SELECT title,status FROM entries WHERE id=?",
+                    (eid,)).fetchone()
+                titles.append(f"#{eid} " + (row["title"] if row else "?")
+                              + (f" ({row['status']})" if row else ""))
+            out.append('<p class="body"><strong>Gate entries to close '
+                       '(exactly these, nothing else):</strong><br>'
+                       + "<br>".join(html.escape(t) for t in titles)
                        + '</p>')
         if a["flagged"]:
             out.append(f'<p class="body"><strong>Flagged:</strong> '

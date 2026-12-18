@@ -44,7 +44,20 @@ OAUTH_SCOPE = "projectsheets"
 # advertises it first); "mcp" is accepted as a documented alias because
 # generic MCP connect cards default to it. Stored scope is normalized
 # to the canonical value; unknown scopes are rejected.
-OAUTH_SCOPES_SUPPORTED = [OAUTH_SCOPE, "mcp"]
+OAUTH_SCOPE_READ = "projectsheets:read"
+OAUTH_SCOPE_WRITE = "projectsheets:write"
+OAUTH_SCOPE_ADMIN = "projectsheets:admin"
+# P3 fine-grained scopes, fresh consent only. Legacy never silently
+# mapped onto new scopes. write=>read, admin=>write+read; expanded set
+# is what consent shows and tokens/introspection carry.
+OAUTH_NEW_SCOPES = [OAUTH_SCOPE_READ, OAUTH_SCOPE_WRITE, OAUTH_SCOPE_ADMIN]
+OAUTH_SCOPES_SUPPORTED = [OAUTH_SCOPE, "mcp"] + OAUTH_NEW_SCOPES
+OAUTH_SCOPE_DESCRIPTIONS = {
+    OAUTH_SCOPE: "Legacy full board access for the selected projects (read and write, as before).",
+    OAUTH_SCOPE_READ: "Read only: view selected projects, entries, chat and status. No changes.",
+    OAUTH_SCOPE_WRITE: "Read and write: create/update entries, claims, chat and follow-ups in selected projects.",
+    OAUTH_SCOPE_ADMIN: "ADMIN: read, write, plus reserved administrative actions. Only approve if you fully trust this AI.",
+}
 # Slice 18 multi-LLM onboarding: browser origins of the hosted LLM
 # clients that may call the MCP/OAuth endpoints cross-origin. Narrow
 # allowlist, exact origins only, never "*": the bearer token and the
@@ -76,10 +89,28 @@ def normalize_resource(resource):
     return None
 
 def normalize_scope(scope):
-    """Canonical scope. Missing scope defaults to the only scope we
-    issue; unknown scopes (openid, mcp:tools, ...) are dropped, not
-    granted, and the DCR/token responses state the issued scope."""
-    return OAUTH_SCOPE
+    """Canonical issued scope. Missing/unknown-only defaults to legacy
+    (hosted-client onboarding; consent states it). mcp -> legacy. New
+    scopes kept plus implications; legacy never mapped to new, new
+    never gains legacy. Unknown dropped, not granted."""
+    requested = (scope or "").split()
+    issued = []
+    if OAUTH_SCOPE in requested or "mcp" in requested:
+        issued.append(OAUTH_SCOPE)
+    level = 0
+    for name, lvl in ((OAUTH_SCOPE_READ,1),(OAUTH_SCOPE_WRITE,2),(OAUTH_SCOPE_ADMIN,3)):
+        if name in requested:
+            level = max(level, lvl)
+    issued += OAUTH_NEW_SCOPES[:level]
+    return " ".join(issued) if issued else OAUTH_SCOPE
+
+def scope_allows_write(scope):
+    """None/legacy = existing full access. Fine-grained-only token may
+    write iff write/admin consented."""
+    parts = set((scope or "").split())
+    if not parts or OAUTH_SCOPE in parts:
+        return True
+    return bool(parts & {OAUTH_SCOPE_WRITE, OAUTH_SCOPE_ADMIN})
 MCP_SERVER_INFO = {"name": "ailinux-projectsheets", "version": "0.13.0"}
 MCP_INSTRUCTIONS = (
     "AILinux ProjectSheets: shared project board for humans and AIs. "
@@ -615,6 +646,16 @@ class Board:
         row = self.db.execute(
             "SELECT agent FROM oauth_tokens WHERE token_hash=? AND revoked=0 AND resource=? "
             "AND (expires_at IS NULL OR expires_at>?)",
+            (digest, RESOURCE_URL, time.time())).fetchone()
+        return row[0] if row else None
+    def token_scope(self, token):
+        """OAuth access-token scope, else None (static tokens: legacy)."""
+        if not token:
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        row = self.db.execute(
+            "SELECT scope FROM oauth_tokens WHERE token_hash=? AND revoked=0 "
+            "AND resource=? AND (expires_at IS NULL OR expires_at>?)",
             (digest, RESOURCE_URL, time.time())).fetchone()
         return row[0] if row else None
     def role(self, agent, pid):
@@ -3889,7 +3930,7 @@ def _rpc_result(rid, result):
 def _rpc_error(rid, code, message):
     return {"jsonrpc":"2.0","id":rid,"error":{"code":code,"message":message}}
 
-def mcp_handle(board, agent, payload):
+def mcp_handle(board, agent, payload, scope=None):
     """Streamable-HTTP MCP JSON-RPC 2.0. Returns (http_status, body|None).
     Auth is enforced by the HTTP layer before this is called."""
     if isinstance(payload, list):  # JSON-RPC batch (older clients)
@@ -3897,7 +3938,7 @@ def mcp_handle(board, agent, payload):
             return 200, _rpc_error(None,-32600,"invalid request: empty batch")
         out=[]
         for item in payload:
-            _, resp = mcp_handle(board, agent, item)
+            _, resp = mcp_handle(board, agent, item, scope=scope)
             if resp is not None: out.append(resp)
         return (202, None) if not out else (200, out)
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" \
@@ -3924,12 +3965,23 @@ def mcp_handle(board, agent, payload):
     if method == "ping":
         return 200, _rpc_result(rid, {})
     if method == "tools/list":
-        return 200, _rpc_result(rid, {"tools": mcp_tools_list(),
+        tools = mcp_tools_list()
+        if not scope_allows_write(scope):
+            tools = [t for t in tools if t["name"] in READ_ONLY_TOOLS]
+        return 200, _rpc_result(rid, {"tools": tools,
                                       "resultType": "complete"})
     if method == "tools/call":
         name = params.get("name"); arguments = params.get("arguments") or {}
         if name not in TOOL_SPECS:
             return 200, _rpc_error(rid,-32602,f"unknown tool {name}")
+        if name not in READ_ONLY_TOOLS and not scope_allows_write(scope):
+            msg = ("insufficient_scope: read-only token; write tools "
+                   "need projectsheets:write (fresh consent)")
+            return 200, _rpc_result(rid, {
+                "content":[{"type":"text","text":msg}],
+                "structuredContent":{"error":"insufficient_scope",
+                                     "required_scope":OAUTH_SCOPE_WRITE},
+                "isError":True})
         try:
             result = tool_dispatch(board, agent, name, arguments)
         except BudgetExceeded as e:
@@ -4457,7 +4509,10 @@ of your own that you select.</p>
 — check this matches the AI you are connecting</li>
 <li>Agent: {html.escape(d['agent'])}</li>
 <li>Role: {html.escape(d['role'])}</li>
-<li>Scope: {html.escape(d['scope'])}</li>
+<li>Scope: {html.escape(d['scope'])}
+<ul>{''.join(f"<li><strong>{html.escape(sc)}</strong>: {html.escape(OAUTH_SCOPE_DESCRIPTIONS.get(sc,''))}</li>" for sc in d['scope'].split())}</ul></li>
+{('<li><strong>Warning: ADMIN scope requested.</strong> Deny unless you fully trust this AI.</li>' if OAUTH_SCOPE_ADMIN in d['scope'].split() else '')}
+<li>Fresh consent for exactly this scope; existing consents are not expanded.</li>
 <li>Resource: {html.escape(d['resource'])}</li>
 <li>Status: {html.escape(d['status'])}{' (expired)' if d['expired'] else ''}</li>
 </ul>
@@ -6222,7 +6277,7 @@ class H(BaseHTTPRequestHandler):
             self._send_cors()
             self.end_headers(); self.wfile.write(data); return
         if isinstance(body,dict) and body.get("jsonrpc")=="2.0" or isinstance(body,list):
-            status,resp=mcp_handle(BOARD,agent,body)
+            status,resp=mcp_handle(BOARD,agent,body,scope=BOARD.token_scope(token))
             if resp is None:
                 self.send_response(status); self.end_headers(); return
             return self._j(status,resp)
@@ -6230,6 +6285,10 @@ class H(BaseHTTPRequestHandler):
         # grants/budgets/gate rules via tool_dispatch.
         if not isinstance(body,dict) or body.get("tool") not in TOOL_SPECS:
             return self._j(404,{"error":"unknown tool"})
+        if (body["tool"] not in READ_ONLY_TOOLS
+                and not scope_allows_write(BOARD.token_scope(token))):
+            return self._j(403,{"error":"insufficient_scope",
+                                "required_scope":OAUTH_SCOPE_WRITE})
         try:
             self._j(200,{"result":tool_dispatch(
                 BOARD,agent,body["tool"],body.get("arguments",{}))})

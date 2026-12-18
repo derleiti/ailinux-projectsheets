@@ -253,3 +253,12 @@ with live grants, so grant revocation is immediate). Tokens and caller
 secrets are never logged or audited. New scopes/consent
 (`projectsheets:read/write/admin`) are a later slice (P3); P1 changes
 nothing for existing clients while the flag is off.
+
+## Fine-grained scopes P3 (draft)
+
+New scopes projectsheets:read / :write / :admin (write implies read,
+admin implies write) require a fresh consent; the consent page explains
+each scope and warns on admin. Legacy projectsheets/mcp are unchanged
+and never silently mapped onto the new scopes. A read-only token sees
+only read tools in tools/list and write calls fail with
+insufficient_scope; introspection carries the exact consented scope.

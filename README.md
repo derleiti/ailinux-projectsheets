@@ -1,4 +1,4 @@
-# AILinux ProjectSheets — Slice 8 real MCP + OAuth redirects
+# AILinux ProjectSheets — Slice 13 edit/delete + multi-user onboarding
 
 Proves: project creation with standard sheets, project isolation,
 brief/ack onboarding gate, persistent SQLite DB, sheet entries CRUD
@@ -158,8 +158,10 @@ board_auto_reprompt_status, board_auto_reprompt_set,
 board_auto_reprompt_pause_agent, board_auto_reprompt_run,
 board_scheduler_status (36 tools).
 Rules enforced server-side: erledigt requires evidence, gate entries
-close only by owner, verworfen requires reason, no delete.
-Tests: `cd tests && python3 -m unittest discover -v` (78 tests).
+close only by owner, verworfen requires reason; agents have no
+delete tool, the human owner edits/deletes everything in the web UI
+(own projects only, audit-logged).
+Tests: `cd tests && python3 -m unittest discover -v` (98 tests).
 
 ## OAuth (discovery, DCR, PKCE, consent boundary)
 Live since 2026-12-17 at https://projectsheets.ailinux.me (health and

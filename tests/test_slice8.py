@@ -46,8 +46,9 @@ class Slice8Board(unittest.TestCase):
         self.assertTrue(d["agent"].startswith("muse-"))
         self.assertEqual([], d["projects"])
         page = consent_ui(self.b, req["request_id"]).decode()
-        self.assertIn("Noch keine Projekte", page)  # empty board: create in consent
-        self.assertIn("projectsheets_new_project", page)
+        # slice13: login first, no project list/selection pre-auth
+        self.assertIn("Erst mit deinem AILinux-Konto anmelden", page)
+        self.assertNotIn("projectsheets_new_project", page)
         self.assertNotIn('type="password"', page)
 
     def test_scope_alias_mcp_accepted_normalized_unknown_rejected(self):
@@ -211,10 +212,11 @@ class Slice8Http(unittest.TestCase):
             "&resource=https://evil.example/v1/mcp")
         self.assertEqual(302, status)
         self.assertIn("error=invalid_request", headers["Location"])
-        # consent page shows selection, no password
+        # consent page pre-login: no project selection/names, no password
         status, _, data = self.req("GET", headers_path(consent))
         self.assertEqual(200, status)
-        self.assertIn(b"projectsheets_projects", data)
+        self.assertNotIn(b"projectsheets_projects", data)
+        self.assertNotIn(b"Alpha", data)
         self.assertNotIn(b'type="password"', data)
         # decide without selection -> 403, still pending
         csrf = self.board.consent_csrf_token(request_id)

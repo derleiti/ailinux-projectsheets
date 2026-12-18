@@ -142,7 +142,7 @@ class Slice4FollowupsBudgets(unittest.TestCase):
             self.assertIn(name,TOOLS)
         self.assertEqual(36,len(TOOLS))
         fid=self.store(prompt="<script>alert(1)</script> weiter",title="Titel <b>")
-        page=web_ui(self.b).decode()
+        page=web_ui(self.b,user='markus').decode()
         self.assertIn("Folgeprompt-Speicher",page)
         self.assertIn("Budgets heute",page)
         self.assertIn("&lt;b&gt;",page)

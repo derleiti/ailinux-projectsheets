@@ -82,17 +82,20 @@ class Slice3Chat(unittest.TestCase):
             b2=Board(path)
             msgs=b2.chat_list("markus",pid)
             self.assertEqual("bleibt gespeichert",msgs[0]["body"])
-            with self.assertRaises(sqlite3.IntegrityError):
-                b2.db.execute("DELETE FROM chat_messages"); b2.db.commit()
-            b2.db.rollback()
-            with self.assertRaises(sqlite3.IntegrityError):
-                b2.db.execute("UPDATE chat_messages SET body='x'"); b2.db.commit()
-            b2.db.rollback(); b2.db.close()
+            # Slice 13: chat is owner-editable/deletable via web;
+            # the audit log remains append-only (test_slice1).
+            mid=msgs[0]["id"]
+            edited=b2.web_chat_update("markus",mid,"korrigiert")
+            self.assertEqual("korrigiert",edited["body"])
+            self.assertTrue(edited["edited_at"])
+            b2.web_chat_delete("markus",mid,confirm=True)
+            self.assertEqual([],b2.chat_list("markus",pid))
+            b2.db.close()
     def test_tools_registered_and_web_ui(self):
         for name in ("board_chat_post","board_chat_list","board_chat_read","board_chat_search"):
             self.assertIn(name,TOOLS)
         self.b.chat_post("nova",self.pid,"<script>alert(1)</script> Status",[self.eid])
-        page=web_ui(self.b).decode()
+        page=web_ui(self.b,user='markus').decode()
         self.assertIn("Gruppenchat",page)
         self.assertIn("&lt;script&gt;",page)
         self.assertNotIn("<script>alert",page)

@@ -128,9 +128,9 @@ class Slice2(unittest.TestCase):
                                        "https://client.example/cb", "wrong", RESOURCE_URL)
         token = self.b.oauth_exchange_code(approved["code"], client["client_id"],
                                            "https://client.example/cb", verifier, RESOURCE_URL)
-        self.assertEqual("nova-oauth", self.b.agent_for(token["access_token"]))
-        self.assertEqual("agent", self.b.role("nova-oauth", self.pid))
-        self.assertIsNone(self.b.role("nova-oauth", self.other))  # no silent expansion
+        self.assertEqual("markus::nova-oauth", self.b.agent_for(token["access_token"]))
+        self.assertEqual("agent", self.b.role("markus::nova-oauth", self.pid))
+        self.assertIsNone(self.b.role("markus::nova-oauth", self.other))  # no silent expansion
         with self.assertRaises(PermissionError):  # code is one-time
             self.b.oauth_exchange_code(approved["code"], client["client_id"],
                                        "https://client.example/cb", verifier, RESOURCE_URL)
@@ -150,7 +150,7 @@ class Slice2(unittest.TestCase):
     def test_web_ui_shows_negotiation_and_bids(self):
         self.b.open_negotiation("brumo", self.eid, window_seconds=600)
         self.b.bid("nova", self.eid, "a", "2h", 0.8)
-        page = web_ui(self.b).decode()
+        page = web_ui(self.b, user='markus').decode()
         self.assertIn("negotiation:offen/lead", page)
         self.assertIn("nova(0.80)", page)
 

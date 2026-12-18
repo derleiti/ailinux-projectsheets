@@ -191,3 +191,41 @@ Eintrag-Referenzen). Sie kosten kein Chat-Budget und prompten niemanden.
 - Grenze: Schreiben/Consent bleiben WP-Admin-/Projekt-Owner-Gate.
   Ein neu erstelltes Nicht-Admin-Konto kann sich anmelden, aber noch
   keine eigenen Projekte schreiben (Multi-Tenant = eigener Slice).
+
+## Slice 13 Edit/Delete + Mehrbenutzer-Onboarding (Draft, nicht live)
+
+- Reihenfolge verbindlich: erst AILinux-/WordPress-Login, danach
+  Projektauswahl. Die unauthentifizierte Consent-Seite zeigt nur
+  Client/Agent/Rolle/Scope, keine Projektnamen/-liste (kein Leak).
+  `POST /oauth/consent/login-start` trägt keine Auswahl mehr durchs
+  Portal. Das mu-Plugin (1.3.0) lässt jeden eingeloggten WP-User zu
+  (kein `manage_options` mehr), Assertion mit `sub`, `sub_id`
+  (WP-User-ID) und ehrlichem `is_admin`, `decision=login` an
+  `POST /oauth/consent/login-callback`. ProjectSheets öffnet eine
+  10-Minuten-Consent-Session (Cookie `ps_consent`, nur Hash in DB),
+  zeigt dann nur die eigenen Projekte des WP-Users, Entscheidung via
+  `POST /oauth/consent/decide-session` (Session-CSRF). Legacy-Flow
+  mit Auswahl in der Assertion (`/oauth/consent/decide`) bleibt für
+  die Übergangszeit, prüft aber ebenfalls Ownership.
+- Derselbe WP-User steuert Web-UI und KI-Grants: `web_sessions.wp_user_id`,
+  `projects.owner_wp_id`, `grants.owner_wp_id` (Migration + Backfill
+  beim ersten Login/Consent mit `sub_id`). Consent gibt nur eigene
+  Projekte frei, Admin-Status ist keine Ausnahme. Agent-Identität
+  wird pro Owner namespaced (`<owner>::<agent>`); bestehende
+  Tokens/Grants behalten die alte Identität bis zum Reconnect.
+  Refresh schneidet mit aktuellen Grants: widerrufene Grants und
+  gelöschte Projekte kommen nicht zurück.
+- Web-UI: anonym keine Projekte, eingeloggt nur eigene. Alles darin
+  editierbar/löschbar (nur Owner, Session + CSRF, Audit, Bestätigung):
+  Projekt Name/Ziel + Löschen mit getipptem Projektnamen (Kaskade),
+  Einträge inkl. Sheet/Evidence + Delete (Gate-Einträge nur Owner),
+  Chat Edit (`edited_at`)/Delete (Append-only-Trigger per Migration
+  entfernt, Audit bleibt append-only), Folgeprompts
+  Titel/Prompt/Grund/Ziel/Status + Delete (Dedup-Hash neu),
+  Agent-Grants widerrufen, Auto-Reprompt schalten/pausieren.
+  Ohne Session 401, fremder User/CSRF 403.
+- Deploy-Gates (je Markus' Go): Merge, mu-Plugin 1.3.0 installieren
+  (Mode 644), Service-Restart mit DB-Backup, danach Live-Beweis mit
+  Nicht-Admin-Testkonto: Consent zeigt vor Login keine Projekte,
+  nach Login nur eigene, Web-UI Edit/Delete, KI-Connect mit Grant
+  nur auf eigene Projekte.

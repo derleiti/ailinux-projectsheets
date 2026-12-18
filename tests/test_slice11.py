@@ -60,7 +60,6 @@ class Slice11Board(unittest.TestCase):
         start = self.b.web_login_start()
         for over in ({"purpose": "projectsheets_consent"},
                      {"decision": "deny"},
-                     {"is_admin": False, "roles": ["subscriber"]},
                      {"request_id": "foreign"},
                      {"nonce": "short"}):
             with self.assertRaises(PermissionError, msg=str(over)):
@@ -156,10 +155,10 @@ class Slice11Http(unittest.TestCase):
         self.assertIn(b"projectsheets_login", data)
         self.assertIn("form-action 'self' https://ailinux.me https://login.ailinux.me",
                       headers["Content-Security-Policy"])
-        # unauthenticated write refused
+        # unauthenticated write refused (401, slice 13)
         status, _, _ = self.req("POST", "/web/entries", urlencode(
             {"project_id": self.pid, "sheet": "todo", "title": "Nope"}), form)
-        self.assertEqual(403, status)
+        self.assertEqual(401, status)
         # login via mock proof (test only) sets HttpOnly cookie
         start = self.board.web_login_start()
         status, headers, _ = self.req("POST", "/login/callback", urlencode(
@@ -204,7 +203,7 @@ class Slice11Http(unittest.TestCase):
         status, _, _ = self.req("POST", "/web/chat", urlencode(
             {"csrf_token": csrf, "project_id": self.pid, "body": "Nope"}),
             auth)
-        self.assertEqual(403, status)
+        self.assertEqual(401, status)
 
 
 if __name__ == "__main__":

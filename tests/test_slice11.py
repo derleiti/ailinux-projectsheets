@@ -154,7 +154,7 @@ class Slice11Http(unittest.TestCase):
         status, headers, data = self.req("GET", "/login")
         self.assertEqual(200, status)
         self.assertIn(b"projectsheets_login", data)
-        self.assertIn("form-action 'self' https://ailinux.me",
+        self.assertIn("form-action 'self' https://ailinux.me https://login.ailinux.me",
                       headers["Content-Security-Policy"])
         # unauthenticated write refused
         status, _, _ = self.req("POST", "/web/entries", urlencode(

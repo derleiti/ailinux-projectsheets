@@ -74,6 +74,8 @@ ACCESS_TOKEN_TTL = 3600
 REFRESH_TOKEN_TTL = 30*24*3600
 SCHEDULER_DEFAULT_INTERVAL = 60
 WP_SITE_URL = os.environ.get("PROJECTSHEETS_WP_SITE_URL", "https://ailinux.me").rstrip("/")
+LOGIN_PORTAL_URL = os.environ.get(
+    "PROJECTSHEETS_LOGIN_PORTAL_URL", "https://login.ailinux.me").rstrip("/")
 WP_PROOF_PURPOSE = "projectsheets_consent"
 WP_WEB_LOGIN_PURPOSE = "projectsheets_web_login"
 WP_PROOF_MAX_TTL = 300
@@ -124,12 +126,16 @@ SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A
 
 class Board:
     def __init__(self, db_path=":memory:", wordpress_proof_verifier=None,
-                 wordpress_proof_secret=None, wordpress_site_url=None):
+                 wordpress_proof_secret=None, wordpress_site_url=None, login_portal_url=None):
         # Live gate: signed WordPress assertion (secret configured) or an
         # injected verifier callable for tests. Default neither = denied.
         self.wordpress_proof_verifier=wordpress_proof_verifier
         self.wordpress_proof_secret=wordpress_proof_secret or None
         self.wordpress_site_url=(wordpress_site_url or WP_SITE_URL).rstrip("/")
+        self.login_portal_url=(login_portal_url or LOGIN_PORTAL_URL).rstrip("/")
+        _portal=urlparse(self.login_portal_url)
+        if _portal.scheme!="https" and _portal.hostname not in ("localhost","127.0.0.1","::1"):
+            raise ValueError("login portal URL must be https")
         self._scheduler_thread=None; self._scheduler_stop=threading.Event()
         self._scheduler_interval=None; self._scheduler_last_error=""
         self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -1424,6 +1430,34 @@ class Board:
         if not token or not secrets.compare_digest(
                 self.consent_csrf_token(request_id), str(token)):
             raise PermissionError("consent CSRF token missing or invalid")
+    def consent_login_portal_url(self, request_id, csrf_token,
+                                 project_ids=None, new_project_name="",
+                                 tab=None):
+        """Slice 12: carry the consent selection through login.ailinux.me.
+
+        The portal authenticates/registers the AILinux account and syncs
+        the WordPress session, then redirects to the signed WP-admin
+        proof page. No password or AILinux token reaches ProjectSheets.
+        """
+        self.check_consent_csrf(request_id, csrf_token)
+        d=self.oauth_consent_details(request_id)
+        if d["status"]!="pending_human_consent" or d["expired"] or not d["proof_configured"]:
+            raise PermissionError("consent request is not pending")
+        if tab not in (None,"","login","register"):
+            raise ValueError("invalid login portal tab")
+        selected=sorted({int(pid) for pid in (project_ids or [])})
+        available={pr["id"] for pr in d["available_projects"]}
+        if not set(selected) <= available:
+            raise ValueError("project selection contains unknown project")
+        new_name=(new_project_name or "").strip()
+        if new_name:
+            self._check_secret(new_name)
+            if len(new_name)>120: raise ValueError("new project name too long")
+        params=[("projectsheets_consent",request_id),
+                ("projectsheets_csrf",csrf_token)]
+        params += [("projectsheets_projects",str(pid)) for pid in selected]
+        if new_name: params.append(("projectsheets_new_project",new_name))
+        return login_portal_url(self, params, tab=tab or None)
     def oauth_approve(self, request_id, human, approved=True,
                       project_ids=None, new_project_name=None):
         """Human side only: call after AILinux login + explicit consent.
@@ -1973,6 +2007,18 @@ def authorization_server_metadata():
             "token_endpoint_auth_methods_supported":["none"],
             "scopes_supported":OAUTH_SCOPES_SUPPORTED}
 
+def login_portal_url(board, proof_params, tab=None):
+    """login.ailinux.me URL that returns to the WP proof page.
+
+    proof_params are the exact projectsheets_* query parameters the
+    mu-plugin expects on ailinux.me. The portal only ever receives
+    that ailinux.me redirect target, never a ProjectSheets secret.
+    """
+    proof=board.wordpress_site_url+"/?"+urlencode(proof_params,doseq=True)
+    params={"redirect":proof}
+    if tab: params["tab"]=tab
+    return board.login_portal_url+"/?"+urlencode(params)
+
 def consent_ui(board, request_id):
     """Human consent page. No password form ever: Markus selects the
     projects here, login + decision happen on ailinux.me (WordPress),
@@ -1992,7 +2038,8 @@ def consent_ui(board, request_id):
         f'{html.escape(pr["name"])} ({html.escape(pr["slug"])})</label><br>'
         for pr in d["available_projects"]) or "<p>Noch keine Projekte vorhanden.</p>"
     if active:
-        form=f"""<form method="get" action="{html.escape(board.wordpress_site_url)}/?projectsheets_consent={html.escape(d['request_id'])}">
+        form=f"""<form method="post" action="/oauth/consent/login-start">
+<input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_consent" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
 <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
@@ -2002,7 +2049,9 @@ oder ein neues anlegen — ohne Auswahl keine Freigabe)</legend>
 <label>Neues Projekt anlegen: <input type="text" name="projectsheets_new_project"
 maxlength="120" placeholder="Projektname"></label>
 </fieldset>
-<button type="submit">Mit AILinux-Konto anmelden und entscheiden</button>
+<button type="submit" name="tab" value="login">Über login.ailinux.me anmelden und entscheiden</button>
+<button type="submit" name="tab" value="register">Konto erstellen und entscheiden</button>
+<button type="submit" formmethod="get" formaction="{html.escape(board.wordpress_site_url)}/">Direkt über WordPress (Fallback)</button>
 </form>"""
     else:
         form=('<p>Live-Proof ist noch nicht konfiguriert oder die Anfrage ist '
@@ -2025,9 +2074,10 @@ Grants entstehen erst mit deiner Entscheidung, nur für die gewählten Projekte.
 <li>Resource: {html.escape(d['resource'])}</li>
 <li>Status: {html.escape(d['status'])}{' (abgelaufen)' if d['expired'] else ''}</li>
 </ul>
-<p>Login und Bestätigung laufen über dein AILinux-Konto (WordPress-Admin-Proof,
-serverseitig geprüft). Hier gibt es kein Passwortfeld und die KI sieht nie
-ein Passwort.</p>
+<p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
+AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Danach
+bestätigt WordPress serverseitig die Admin-Berechtigung. Hier gibt es kein
+Passwortfeld und die KI sieht nie ein Passwort.</p>
 {form}""".encode()
 
 def login_ui(board):
@@ -2041,16 +2091,24 @@ def login_ui(board):
                 "<h1>AILinux ProjectSheets — Login</h1>"
                 f"<p>{html.escape(str(e))}</p>"
                 '<p><a href="/">Zurück zum Board</a></p>').encode()
-    form = f"""<form method="get" action="{html.escape(board.wordpress_site_url)}/">
+    proof_params=[("projectsheets_login",start["challenge"]),
+                  ("projectsheets_csrf",start["csrf_token"])]
+    portal=html.escape(login_portal_url(board,proof_params))
+    portal_register=html.escape(login_portal_url(board,proof_params,tab="register"))
+    form = f"""<p><a href="{portal}"><button type="button">Über login.ailinux.me anmelden</button></a>
+<a href="{portal_register}"><button type="button">AILinux-Konto erstellen</button></a></p>
+<form method="get" action="{html.escape(board.wordpress_site_url)}/">
 <input type="hidden" name="projectsheets_login" value="{html.escape(start['challenge'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(start['csrf_token'])}">
-<button type="submit">Mit AILinux-Konto anmelden</button>
+<button type="submit">Direkt über WordPress (Fallback)</button>
 </form>"""
     return f"""<!doctype html><meta charset=utf-8>
 <title>ProjectSheets Login</title>
 <h1>AILinux ProjectSheets — Login</h1>
-<p>Login läuft über dein AILinux-Konto (WordPress-Admin-Proof,
-serverseitig geprüft). Hier gibt es kein Passwortfeld. Schreiben im
+<p>Anmelden oder Konto erstellen läuft über login.ailinux.me mit deinem
+AILinux-Konto (Registrierung kann einen Invite-Code verlangen). Danach
+bestätigt WordPress serverseitig die Admin-Berechtigung und ProjectSheets
+setzt die eigene Session. Hier gibt es kein Passwortfeld. Schreiben im
 Web darf nur der jeweilige Projekt-Owner; jede Schreibaktion braucht
 Session plus CSRF-Token.</p>
 {form}
@@ -2212,7 +2270,7 @@ class H(BaseHTTPRequestHandler):
         # with a stricter global CSP (vhost widens /login like /oauth/).
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://ailinux.me; "
+            "form-action 'self' https://ailinux.me https://login.ailinux.me; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
@@ -2327,6 +2385,19 @@ class H(BaseHTTPRequestHandler):
                     body.get("grant_types"),body.get("response_types"),
                     body.get("token_endpoint_auth_method"),
                     body.get("scope")))
+            if path=="/oauth/consent/login-start":
+                sel=body.get("project_ids")
+                if isinstance(sel,str):
+                    sel=[int(x) for x in sel.split(",") if x.strip()]
+                elif isinstance(sel,list):
+                    sel=[int(x) for x in sel]
+                else:
+                    sel=[]
+                return self._redirect(BOARD.consent_login_portal_url(
+                    body.get("request_id") or body.get("projectsheets_consent",""),
+                    body.get("csrf_token",""),sel,
+                    body.get("projectsheets_new_project",""),
+                    tab=body.get("tab") or None))
             if path=="/oauth/consent/decide":
                 BOARD.check_consent_csrf(body.get("request_id",""),
                                          body.get("csrf_token",""))
@@ -2464,7 +2535,7 @@ class H(BaseHTTPRequestHandler):
         # COOP allow-popups keeps the OAuth popup flow working.
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://ailinux.me; "
+            "form-action 'self' https://ailinux.me https://login.ailinux.me; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
         self.send_header("X-Content-Type-Options","nosniff")

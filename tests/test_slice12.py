@@ -53,7 +53,7 @@ class Slice12Board(unittest.TestCase):
         self.assertEqual([self.req["request_id"]], pq["projectsheets_consent"])
         self.assertNotIn("projectsheets_projects", pq)  # slice13: login first
         page = consent_ui(self.b, self.req["request_id"]).decode()
-        self.assertIn('action="/oauth/consent/login-start"', page)
+        self.assertIn('action="https://projectsheets.ailinux.me/oauth/consent/login-start"', page)
         self.assertIn('value="register"', page)
         self.assertNotIn('type="password"', page)
 

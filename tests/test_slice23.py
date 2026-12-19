@@ -160,8 +160,8 @@ class Slice23Ui(unittest.TestCase):
                       src)
         self.assertIn("form-action 'self' https://projectsheets.ailinux.me ", src)
         src = inspect.getsource(app.H._oauth_headers)
-        self.assertIn("form_action_origin", src)
-        self.assertNotIn("https:;", src)
+        self.assertIn("form-action 'self' https:;", src)
+        self.assertIn("script-src 'none'", src)
         self.assertNotIn("unsafe-eval", src)
 
 

@@ -132,12 +132,9 @@ class ConsentFormActionCspHttp(unittest.TestCase):
         self.assertTrue(
             browser_allows_form_redirect(csp, BASE_URL, CALLBACK), csp)
         sources = form_action_sources(csp)
-        self.assertIn("https://chatgpt.com", sources)
-        self.assertNotIn("https:", sources)
-        self.assertEqual(
-            {"'self'", "https://projectsheets.ailinux.me",
-         "https://ailinux.me", "https://login.ailinux.me",
-             "https://chatgpt.com"}, set(sources))
+        # https: covers callback + further hops in other parties'
+        # redirect chains (live bug 2026-12-19 15:36 CET)
+        self.assertEqual({"'self'", "https:"}, set(sources))
         # after login: English selection form with Approve/Deny
         self.login(rid)
         status, hdrs, data = self.req("GET", f"/oauth/consent?request_id={rid}")

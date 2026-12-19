@@ -329,3 +329,24 @@ Agents with a project grant get the same read surface as MCP tools
 ever handed to `git ls-tree`/`cat-file` at the synced commit inside
 the mirror. Editing arrives in a later slice as branch/PR with
 tests and owner gates; nothing here writes to GitHub or production.
+
+## Intelligence gateway (Slice A, dark by default)
+
+One MCP endpoint outside, two services inside. With
+`PROJECTSHEETS_INTELLIGENCE_GATEWAY_ENABLED=1` the board aggregates
+the internal Intelligence catalog (`intel_*` tools) into the same
+`tools/list` and routes `intel_*` `tools/call`s to the localhost
+Intelligence service (`PROJECTSHEETS_INTELLIGENCE_URL`, default
+`http://127.0.0.1:18767/v1/mcp`; loopback http only, anything else
+keeps the gateway dark). The caller's bearer token is forwarded only
+to that loopback upstream — same audience, Intelligence introspects
+it and enforces `projectsheets:read/write/admin` scopes and project
+grants itself; legacy-scope tokens get a clean `insufficient_scope`
+error and a board-only catalog. The token is never logged. Upstream
+calls are timeout- and size-bounded, redirects are not followed, the
+catalog is cached briefly per scope, and a circuit breaker degrades
+to board-only tools when Intelligence is down. Default is OFF
+(behaviour identical to the pre-gateway board); rollback is flag off.
+Activation (separate owner Go): deploy dark, set the flag in the
+service environment, restart, then live-verify `tools/list`,
+`board_whoami` and one `intel_doc_search` with a fresh consent.

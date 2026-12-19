@@ -351,7 +351,7 @@ Activation (separate owner Go): deploy dark, set the flag in the
 service environment, restart, then live-verify `tools/list`,
 `board_whoami` and one `intel_doc_search` with a fresh consent.
 
-## GitHub App onboarding (Slice 1, dark by default)
+## GitHub App onboarding (Slices 1+2, dark by default)
 
 A ProjectSheets user can connect a GitHub account or organisation once
 via a dedicated **GitHub App** (working name `AILinux ProjectSheets`,
@@ -361,13 +361,53 @@ installer/org admin selects the repositories (default recommendation:
 only selected repositories, not all), and ProjectSheets receives
 short-lived installation tokens (1 hour, RAM cache only).
 
-Slice 1 only connects, verifies, lists and locally disconnects
+Slice 1 connects, verifies, lists and locally disconnects
 installations (`GET /github`, `GET /github/connect`,
 `GET /github/setup`, `POST /github/disconnect`). Connecting creates
 **no agent grants** and imports nothing; agents still only see
-projects with their own grant. Importing private/org repositories and
-private mirror sync are Slice 2, webhook processing and revocation
-states are Slice 3. The webhook endpoint (`POST /github/webhook`)
+projects with their own grant.
+
+Slice 2 adds the repository selection and private mirror sync. Per
+active installation, "Select repositories to import"
+(`POST /github/repositories`, POST-only so private repository names
+and the search text never travel in a URL) lists every repository
+the installation may read via `GET /installation/repositories`,
+paginated at 100 per page, with server-side search and checkboxes
+showing visibility (public/private), owner, language, default
+branch and archived/fork markers. Nothing is preselected: only
+checked repositories are imported (`POST /github/import`), private
+and organisation repositories included. The full list is fetched
+and the selection validated before anything is written, so a rate
+limit (reported honestly with the reset time) or a repository that
+was deselected on GitHub imports nothing half-way. Import is
+idempotent by GitHub repository id; existing projects are adopted
+without ever overwriting their name or goal, and importing still
+creates **no agent grants** — private repository metadata lands
+only in the owner's project and its GitHub status entry (which now
+also records visibility and the installation account). The project
+additionally stores `github_owner`, `github_visibility`,
+`github_installation_id`, `github_access_state`
+(`ok`/`lost`/`never`) and `github_synced_at` in additive columns
+that are only created while the flag is on.
+
+The source mirror sync works for installation-linked (private/org)
+projects too. Before every sync the server re-checks that the
+installation is still active for this user and that the repository
+(by GitHub repo id, so renames/transfers heal the stored link) is
+still in the installation's selection. Otherwise the sync fails
+honestly with "GitHub access lost", the project is marked
+`github_access_state=lost`, and the previous mirror stays readable;
+disconnecting an installation marks its projects the same way.
+The short-lived installation token is passed to git only as an
+`Authorization: Bearer` HTTP header via git's environment config
+(`GIT_CONFIG_*` `http.https://github.com/.extraHeader`, redirects
+disabled) — never in the remote URL, `.git/config`, the process
+list/argv, the database, audit, logs or error messages (git error
+tails are scrubbed). All existing mirror rules stay: fixed
+https-only `github.com/<owner>/<repo>.git` URL, hooks/submodules/
+LFS off, size cap, atomic clone, failed sync keeps the old mirror.
+Webhook processing and the full revocation state machine are
+Slice 3. The webhook endpoint (`POST /github/webhook`)
 already exists dark: the HMAC-SHA256 signature is checked, a valid
 delivery is answered `202` and discarded unprocessed, an invalid one
 `401`. Disconnecting only unlinks ProjectSheets locally; it deletes
@@ -376,10 +416,17 @@ read-only: **Metadata read** and **Contents read** (no write, no
 administration, no secrets/actions/workflows/members).
 
 Everything is behind `PROJECTSHEETS_GITHUB_APP_ENABLED` (default
-off). With the flag off there is no GitHub UI and every `/github*`
-route answers `404`, exactly like an unknown path. Rollback is flag
-off (data stays); the code can additionally be rolled back to the
-previous commit.
+off). With the flag off there is no GitHub UI, every `/github*`
+route answers `404` exactly like an unknown path, and a fresh
+database gets neither the `github_installations` table nor the new
+project columns. Rollback is flag off (UI/routes gone, data and
+mirrors stay; installation-linked projects then report "GitHub
+access lost" on sync instead of syncing); the code can additionally
+be rolled back to the previous commit — the additive table/columns
+are inert for old code and can be dropped manually after a DB
+backup. No tokens are stored anywhere: installation tokens live
+only in the RAM cache and, during a private sync, in the git child
+process environment.
 
 ### Manual app registration (Markus, in the browser)
 
@@ -419,8 +466,11 @@ key must never be pasted into a chat.
    `PROJECTSHEETS_GITHUB_APP_ENABLED=1` and restart. Sign in on
    projectsheets.ailinux.me, open **GitHub**, connect the `derleiti`
    account first (select only the intended repositories), verify the
-   installation shows as active, then repeat for the `TwinWeave-AI`
-   organisation (coordinate the repository selection with Marcel).
+   installation shows as active, use "Select repositories to
+   import" to import the checked private repositories, and sync a
+   private project's source mirror once to verify. Then repeat for
+   the `TwinWeave-AI` organisation (coordinate the repository
+   selection with Marcel).
 9. Key rotation: generate a new private key in the GitHub App
    settings, replace the server file/env, restart, verify a connect
    or token fetch, then delete the old key on GitHub.

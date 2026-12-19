@@ -283,8 +283,8 @@ class Slice24Http(unittest.TestCase):
         self.assertNotIn(b"Alpha", data)
         csps = self.header(headers, "Content-Security-Policy")
         self.assertEqual(len(csps), 1)
-        self.assertIn("form-action 'self' https://ailinux.me "
-                      "https://login.ailinux.me https://chatgpt.com",
+        self.assertIn("form-action 'self' https://projectsheets.ailinux.me "
+                      "https://ailinux.me https://login.ailinux.me https://chatgpt.com",
                       csps[0])
 
 

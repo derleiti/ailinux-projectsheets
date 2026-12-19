@@ -135,7 +135,8 @@ class ConsentFormActionCspHttp(unittest.TestCase):
         self.assertIn("https://chatgpt.com", sources)
         self.assertNotIn("https:", sources)
         self.assertEqual(
-            {"'self'", "https://ailinux.me", "https://login.ailinux.me",
+            {"'self'", "https://projectsheets.ailinux.me",
+         "https://ailinux.me", "https://login.ailinux.me",
              "https://chatgpt.com"}, set(sources))
         # after login: English selection form with Approve/Deny
         self.login(rid)

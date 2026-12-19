@@ -4725,7 +4725,7 @@ belong to your AILinux account <strong>{html.escape(user)}</strong>
 and to the AI client named above. Choose your own
 projects for this AI (at least one, or create a new one — no
 selection, no grant):</p>
-<form method="post" action="/oauth/consent/decide-session">
+<form method="post" action="{BASE_URL}/oauth/consent/decide-session">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="csrf_token" value="{html.escape(scsrf)}">
 <input type="hidden" name="consent_proof" value="{html.escape(sproof)}">
@@ -4738,7 +4738,7 @@ maxlength="120" placeholder="Project name"></label>
 <button type="submit" class="danger" name="approved" value="false">Deny</button>
 </form>"""
     elif active:
-        form=f"""<form method="post" action="/oauth/consent/login-start">
+        form=f"""<form method="post" action="{BASE_URL}/oauth/consent/login-start">
 <input type="hidden" name="request_id" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_consent" value="{html.escape(d['request_id'])}">
 <input type="hidden" name="projectsheets_csrf" value="{html.escape(csrf)}">
@@ -5981,7 +5981,9 @@ class H(BaseHTTPRequestHandler):
         # with a stricter global CSP (vhost widens /login like /oauth/).
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://ailinux.me https://login.ailinux.me; "
+            "form-action 'self' https://projectsheets.ailinux.me "
+            "https://ailinux.me https://login.ailinux.me; "
+            "script-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
@@ -6611,8 +6613,10 @@ class H(BaseHTTPRequestHandler):
         extra = f" {form_action_origin}" if form_action_origin else ""
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://ailinux.me "
+            "form-action 'self' https://projectsheets.ailinux.me "
+            "https://ailinux.me "
             f"https://login.ailinux.me{extra}; "
+            "script-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")
         self.send_header("X-Content-Type-Options","nosniff")

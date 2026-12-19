@@ -350,3 +350,19 @@ to board-only tools when Intelligence is down. Default is OFF
 Activation (separate owner Go): deploy dark, set the flag in the
 service environment, restart, then live-verify `tools/list`,
 `board_whoami` and one `intel_doc_search` with a fresh consent.
+
+## Agent-Pass Slice A1 (registry dark, off by default)
+
+Owner-signed agent identity (board entry 307): agents stay autonomous
+in everyday work, critical actions later get an owner passkey
+confirmation instead of a chat approval. A1 is only the registry data
+model plus read-only verification (`agent_pass.py`, docs in
+`docs/AGENT-PASS.md`): with `PROJECTSHEETS_AGENT_PASS_ENABLED` off
+(default) the board is exactly the pre-A1 board (45 tools, approvals
+unchanged); with it on, three read tools appear
+(`board_agent_pass_list/get/verify`, verify always fresh from the DB,
+unknown/revoked fail closed) and still no write path, no signature
+check, no codes, no passkey. Classification is fail-closed:
+`classify_action` knows an exact autonomous allowlist, everything else
+(unknown tools, merge/deploy/delete/cost/external posting) is
+critical. Rollback is flag off; the additive tables stay.

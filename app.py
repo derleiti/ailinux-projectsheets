@@ -515,6 +515,9 @@ class Board:
                               ("entries","assigned_at","REAL"),
                               ("entries","assigned_source",
                                "TEXT DEFAULT ''"),
+                              ("entries","compact_summary","TEXT DEFAULT ''"),
+                              ("entries","compact_summary_version","INT"),
+                              ("entries","compact_summary_author","TEXT DEFAULT ''"),
                               ("approvals","gate_entry_ids",
                                "TEXT DEFAULT '[]'")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -746,6 +749,50 @@ class Board:
             d["approval_required"]=bool(d.get("gate")) or any(
                 a["status"] in ("pending","approved") for a in d["linked_approvals"])
         return rows
+    def compact_context(self, agent, pid, section=None, limit=8, before_id=None):
+        """Project-scoped read projection; full records remain authoritative."""
+        self._require(agent, pid)
+        return _compact_context(self, pid, section, limit, before_id)
+
+    def set_compact_summary(self, agent, eid, version, summary):
+        """One reviewed summary per entry; never replace the source text."""
+        if type(eid) is not int or not 1 <= eid <= 2**63 - 1:
+            raise ValueError("invalid entry ID")
+        if type(version) is not int or version < 1:
+            raise ValueError("version must be a positive integer")
+        if not isinstance(summary, str) or len(summary) > 140 or "\n" in summary or "\r" in summary:
+            raise ValueError("summary must be one line, up to 140 characters")
+        summary = " ".join(summary.split())
+        self._check_secret(summary)
+        with self.lock:
+            e = self._entry(eid)
+            pid = e["project_id"]
+            self._require_ack(agent,pid)
+            if e["gate"] or self.db.execute(
+                    "SELECT 1 FROM approvals WHERE project_id=? AND entry_ref=? "
+                    "AND status IN ('pending','approved')", (pid,eid)).fetchone():
+                raise PermissionError("summaries cannot be edited on gated work")
+            if self.role(agent,pid) != "owner" and not self.db.execute(
+                    "SELECT 1 FROM claims WHERE entry_id=? AND agent=? "
+                    "AND active=1 AND expires_at>?", (eid,agent,time.time())).fetchone():
+                raise PermissionError("an active claim is required")
+            if e["version"] != version:
+                raise ValueError("version conflict: reload entry")
+            current = (e["compact_summary"] if e["compact_summary_version"] == version
+                       else "")
+            if current == summary:
+                return {"entry_id":eid,"version":version,"changed":False}
+            self._budget_check(agent,pid,"write")
+            self.db.execute(
+                "UPDATE entries SET compact_summary=?,compact_summary_version=?,"
+                "compact_summary_author=?,version=? WHERE id=?",
+                (summary,version+1,agent if summary else "",version+1,eid))
+            self._budget_record(agent,pid,"write")
+            self._audit(agent,"compact_summary_set",pid,eid,"saved" if summary else "cleared")
+            self._bump()
+            self.db.commit()
+            return {"entry_id":eid,"version":version+1,"changed":True}
+
     def get_entry(self, agent, eid):
         e=self._entry(eid); self._require(agent,e["project_id"])
         self.expire_negotiations()
@@ -3759,6 +3806,10 @@ def tool_dispatch(board, agent, name, x):
      "board_ack_brief": lambda: board.ack(agent,x["project_id"]),
      "board_create_entry": lambda: {"entry_id":board.create_entry(agent,x["project_id"],x["sheet"],x["title"],x.get("body",""),x.get("priority","normal"),x.get("gate",""))},
      "board_list_entries": lambda: board.list_entries(agent,x["project_id"],x.get("sheet"),x.get("status"),x.get("limit",100)),
+     "board_compact_context": lambda: board.compact_context(
+         agent,x["project_id"],x.get("section"),x.get("limit",8),x.get("before_id")),
+     "board_set_compact_summary": lambda: board.set_compact_summary(
+         agent,x["entry_id"],x["version"],x["summary"]),
      "board_get_entry": lambda: board.get_entry(agent,x["entry_id"]),
      "board_update_entry": lambda: board.update_entry(agent,x["entry_id"],x["fields"],x["version"]),
      "board_add_evidence": lambda: board.add_evidence(agent,x["entry_id"],x["evidence"]),
@@ -3841,6 +3892,19 @@ TOOL_SPECS = {
  "board_ack_brief": ("Acknowledge the project brief; required before write tools.", {"project_id":_I}, ["project_id"]),
  "board_create_entry": ("Create a sheet entry (status/priority/gate).", {"project_id":_I,"sheet":_S,"title":_S,"body":_S,"priority":_S,"gate":_S}, ["project_id","sheet","title"]),
  "board_list_entries": ("List sheet entries, optionally filtered by sheet/status.", {"project_id":_I,"sheet":_S,"status":_S,"limit":_I}, ["project_id"]),
+ "board_compact_context": (
+     "Short project context for workflows. Browse decisions, next, updates, "
+     "reference or history; use board_get_entry for complete evidence. No writes.",
+     {"project_id":_I,"section":{"type":"string","enum":[
+         "decisions","next","updates","reference","history"]},
+      "limit":{"type":"integer","minimum":1,"maximum":12},
+      "before_id":{"type":"integer","minimum":1}}, ["project_id"]),
+ "board_set_compact_summary": (
+     "Store a sourced human-readable summary without editing original text or evidence. "
+     "Read/ack the brief, claim the entry, and read its details first; "
+     "empty summary clears it. Gated work is excluded.",
+     {"entry_id":_I,"version":_I,"summary":{"type":"string","maxLength":140}},
+     ["entry_id","version","summary"]),
  "board_get_entry": ("Get one entry incl. claim and referencing chat messages.", {"entry_id":_I}, ["entry_id"]),
  "board_update_entry": ("Update entry fields with optimistic locking (version).", {"entry_id":_I,"fields":_O,"version":_I}, ["entry_id","fields","version"]),
  "board_add_evidence": ("Attach evidence text to an entry (required to mark done).", {"entry_id":_I,"evidence":_S}, ["entry_id","evidence"]),
@@ -3887,7 +3951,7 @@ TOOL_SPECS = {
 # connector plans. Read tools must say so; write tools say so too.
 READ_ONLY_TOOLS = frozenset({
  "board_whoami","board_overview","board_project_brief",
- "board_list_entries","board_get_entry","board_audit",
+ "board_list_entries","board_compact_context","board_get_entry","board_audit",
  "board_list_bids","board_negotiation_status",
  "board_chat_list","board_chat_read","board_chat_search",
  "board_followup_list","board_followup_get",
@@ -4686,7 +4750,125 @@ def _truncate(text, limit=300):
         return text, False
     return text[:limit].rsplit(" ", 1)[0] + " …", True
 
-def _entry_card(board, e, csrf, project_name=""):
+COMPACT_SECTIONS = {
+    "decisions": ("Decisions", "approvals"),
+    "next": ("Next steps", "todo"),
+    "updates": ("Updates", "status"),
+    "reference": ("Goals and references", "ziele"),
+    "history": ("History", "audit"),
+}
+
+def _excerpt(text, limit):
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    head = text[:limit - 1]
+    return (head.rsplit(" ", 1)[0] if " " in head else head) + "…"
+
+def _entry_preview(body, title):
+    lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
+    if lines and lines[0].removeprefix("#").strip() == title.strip():
+        lines.pop(0)
+    return _excerpt(" ".join(lines), 140)
+
+def _entry_url(entry_id):
+    return "/web/entry?" + urlencode({"id": entry_id})
+
+def _compact_context(board, pid, section=None, limit=8, before_id=None):
+    if section is not None and (not isinstance(section, str) or section not in COMPACT_SECTIONS):
+        raise ValueError("unknown compact section")
+    if type(limit) is not int or not 1 <= limit <= 12:
+        raise ValueError("limit must be an integer from 1 to 12")
+    if before_id is not None and (section is None or type(before_id) is not int
+                                  or not 1 <= before_id <= 2**63 - 1):
+        raise ValueError("before_id requires a section and a positive integer")
+    # Keep one entry in one section. Gate and approval pointers take precedence
+    # over status/history, including approvals attached to otherwise closed work.
+    classified = """
+        SELECT e.id, e.title, e.body, e.status, e.priority, e.gate, e.version,
+               e.compact_summary, e.compact_summary_version,
+        CASE
+          WHEN EXISTS (SELECT 1 FROM approvals a WHERE a.project_id=e.project_id
+              AND a.entry_ref=e.id AND a.status IN ('pending','approved'))
+               OR (e.gate!='' AND e.status NOT IN ('erledigt','verworfen'))
+            THEN 'decisions'
+          WHEN e.status IN ('erledigt','verworfen') OR e.sheet='audit' THEN 'history'
+          WHEN e.sheet='todo' THEN 'next'
+          WHEN e.sheet IN ('status','implementierung') THEN 'updates'
+          ELSE 'reference'
+        END AS section
+        FROM entries e WHERE e.project_id=?
+    """
+    sections = {}
+    sections_to_show = (section,) if section else tuple(COMPACT_SECTIONS)
+    for key in sections_to_show:
+        sql = "SELECT * FROM (" + classified + ") WHERE section=?"
+        args = [pid, key]
+        if before_id is not None:
+            sql += " AND id<?"
+            args.append(before_id)
+        rows = board.db.execute(sql + " ORDER BY id DESC LIMIT ?",
+                                args + [limit + 1]).fetchall()
+        entries = []
+        for e in rows[:limit]:
+            item = {k:e[k] for k in ("id","version","status","priority")}
+            item["title"] = _excerpt(e["title"], 110)
+            curated = (e["compact_summary"] and
+                       e["compact_summary_version"] == e["version"] and key != "decisions")
+            preview = e["compact_summary"] if curated else _entry_preview(e["body"], e["title"])
+            if curated:
+                item["preview_type"] = "agent_summary"
+            if preview and preview != item["title"]:
+                item["preview"] = preview
+            if e["gate"]:
+                item["gate"] = e["gate"]
+            if key == "decisions":
+                item["approval_required"] = True
+            item["url"] = _entry_url(e["id"])
+            entries.append(item)
+        page = {"entries": entries}
+        if len(rows) > limit:
+            page["next_before_id"] = entries[-1]["id"]
+        sections[key] = page
+    return {"project_id": pid, "sections": sections}
+
+def _compact_overview(board, project, already_shown):
+    pid = project["id"]
+    sections = _compact_context(board, pid, limit=12)["sections"]
+    out = ['<section class="card"><h2>At a glance</h2>']
+    for key, (label, tab) in COMPACT_SECTIONS.items():
+        page = sections[key]
+        out.append(f'<h3>{label} <a class="muted small" href="{_tab_url(tab,pid)}">Browse</a></h3>')
+        out.append('<ul class="plain">')
+        visible = [e for e in page["entries"] if e["id"] not in already_shown][:3]
+        for item in visible:
+            out.append(f'<li><a href="{item["url"]}">#{item["id"]} '
+                       f'{html.escape(item["title"])}</a> '
+                       f'{_badge(_label(item["status"]))}')
+            if item.get("preview_type") == "agent_summary":
+                out.append(_badge("AI summary"))
+            if item.get("preview"):
+                out.append(f'<br><span class="muted small">{html.escape(item["preview"])}</span>')
+            out.append("</li>")
+        if not visible:
+            out.append('<li class="muted small">No additional entries.</li>')
+        out.append("</ul>")
+    return "".join(out) + "</section>"
+
+def _entry_detail_ui(board, user, eid, csrf, wp_id=None, theme=None):
+    e = board._entry(eid)
+    try:
+        board._require_owner(user, e["project_id"], wp_id)
+    except PermissionError:
+        # Same response as missing entry; do not reveal another project's IDs.
+        raise KeyError(eid) from None
+    back = _tab_url("overview", e["project_id"])
+    body = (f'<p><a href="{back}">Back to project overview</a></p>'
+            + _entry_card(board, e, csrf, show_full=True))
+    return _shell(f'Entry #{eid}', body, user=user, csrf=csrf,
+                  theme=theme, return_to=_entry_url(eid)).encode()
+
+def _entry_card(board, e, csrf, project_name="", show_full=False):
     """One entry as a readable card: title first, badges, short text,
     full text and edit/delete behind <details> (no text walls)."""
     claim = board.db.execute(
@@ -4720,11 +4902,19 @@ def _entry_card(board, e, csrf, project_name=""):
            f'{" · claimed by " + html.escape(claim[0]) if claim else ""}'
            f'{" · in queue for " + html.escape(e["assigned_agent"]) if e["status"] == "in_queue" and e["assigned_agent"] else ""}'
            f' · updated {when}{bids}</p>']
-    short, cut = _truncate(e["body"])
+    curated = (e["compact_summary"] and e["compact_summary_version"] == e["version"]
+               and not e["gate"] and not board.db.execute(
+                   "SELECT 1 FROM approvals WHERE project_id=? AND entry_ref=? "
+                   "AND status IN ('pending','approved')",
+                   (e["project_id"],e["id"])).fetchone())
+    short = e["compact_summary"] if curated else _entry_preview(e["body"], e["title"])
+    if curated:
+        out.append(_badge("AI summary"))
+    cut = bool(curated) or short != (e["body"] or "").strip()
     if short:
         out.append(f'<p class="body">{html.escape(short)}</p>')
     if cut or e["evidence"]:
-        out.append("<details><summary>Full text"
+        out.append(("<details open>" if show_full else "<details>") + "<summary>Full text"
                    + (" and evidence" if e["evidence"] else "")
                    + "</summary>")
         if cut:
@@ -5470,7 +5660,6 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
             if counts.get("approvals_pending", 0):
                 out.append(_approval_cards(board, scope_ids, csrf,
                                            names, limit=8))
-            shown_ids = {e["id"] for e in gates}
             if gates:
                 out.extend(_entry_card(board, e, csrf,
                                        names.get(e["project_id"], ""))
@@ -5486,27 +5675,14 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
                        f"('hoch','kritisch') AND status IN "
                        f"({open_marks})"),
                 params=OPEN_STATUSES, limit=8)
-            shown_ids.update(e["id"] for e in hot)
             if hot:
                 out.append('<section class="card"><h2>High '
                            'priority</h2></section>')
                 out.extend(_entry_card(board, e, csrf,
                                        names.get(e["project_id"], ""))
                            for e in hot)
-            marks = ",".join("?" * len(scope_ids))
-            latest = [e for e in board.db.execute(
-                f"SELECT * FROM entries WHERE project_id IN ({marks}) "
-                "ORDER BY COALESCE(updated_at, created_at) DESC, "
-                "id DESC LIMIT 25", list(scope_ids)).fetchall()
-                if e["id"] not in shown_ids][:5]
-            if latest:
-                out.append('<section class="card"><h2>Latest '
-                           'activity</h2><p class="muted small">'
-                           'Newest entries across all sheets, '
-                           'including the latest status.</p></section>')
-                out.extend(_entry_card(board, e, csrf,
-                                       names.get(e["project_id"], ""))
-                           for e in latest)
+            out.append(_compact_overview(board, focus,
+                                         {e["id"] for e in (*gates, *hot)}))
             out.append('<h2>Your projects</h2><div class="grid">')
             out.extend(_project_card(board, p) for p in projects)
             out.append("</div>")
@@ -5902,6 +6078,25 @@ class H(BaseHTTPRequestHandler):
             self.send_response(405)
             self.send_header("Allow","POST")
             self._send_cors(); self.end_headers()
+        elif path=="/web/entry":
+            token=self._session_token()
+            info=BOARD.web_session_info(token)
+            if not info:
+                self._web_redirect("/login")
+            else:
+                q=parse_qs(parsed.query)
+                try:
+                    eid=int(q.get("id",["0"])[0])
+                    if not 1 <= eid <= 2**63 - 1:
+                        raise ValueError("invalid entry ID")
+                    data=_entry_detail_ui(
+                        BOARD,info["user"],eid,BOARD.web_csrf_token(token),
+                        wp_id=info.get("wp_user_id"),theme=self._theme())
+                    self._html(200,data)
+                except (KeyError,ValueError):
+                    self._html(404,_error_page(
+                        "ProjectSheets","Entry not found","No entry available.",
+                        theme=self._theme()))
         elif path=="/web/source":
             q={k:v[0] for k,v in parse_qs(parsed.query).items()}
             info=BOARD.web_session_info(self._session_token())

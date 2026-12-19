@@ -136,10 +136,10 @@ class Slice24Themes(unittest.TestCase):
 
     def test_overview_no_duplicate_entries(self):
         page = self.page(("light", "ailinux", "tok"))
-        self.assertEqual(page.count("<h3>Gate entry</h3>"), 1)
-        self.assertEqual(page.count("<h3>Hot entry</h3>"), 1)
-        self.assertIn("Latest activity", page)
-        self.assertEqual(page.count("<h3>Status entry</h3>"), 1)
+        self.assertEqual(page.count(">Gate entry<"), 1)
+        self.assertEqual(page.count(">Hot entry<"), 1)
+        self.assertIn("At a glance", page)
+        self.assertRegex(page, r'href="/web/entry\?id=[0-9]+">#[0-9]+ Status entry</a>')
 
     def test_berlin_time_winter_and_summer(self):
         winter = datetime(2026, 12, 18, 15, 0,

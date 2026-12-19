@@ -3930,7 +3930,226 @@ def _rpc_result(rid, result):
 def _rpc_error(rid, code, message):
     return {"jsonrpc":"2.0","id":rid,"error":{"code":code,"message":message}}
 
-def mcp_handle(board, agent, payload, scope=None):
+# --- Intelligence gateway (Slice A, dark by default) -------------------
+# One MCP endpoint outside, two services inside: when explicitly enabled
+# via PROJECTSHEETS_INTELLIGENCE_GATEWAY_ENABLED, tools/list aggregates
+# the board catalog with the internal Intelligence catalog (intel_*) and
+# tools/call routes intel_* to the localhost Intelligence service. The
+# caller's bearer token is forwarded only to that loopback upstream
+# (same audience; Intelligence introspects it and decides scopes/grants
+# itself) and is never logged. Default OFF: behaviour is exactly the
+# pre-gateway board. Rollback = flag off. Intelligence down degrades to
+# board-only tools/list and a clean MCP error for intel_* calls.
+INTELLIGENCE_GATEWAY_DEFAULT_URL = "http://127.0.0.1:18767/v1/mcp"
+INTELLIGENCE_GATEWAY_MAX_RESPONSE = 1_000_000
+
+class IntelligenceGatewayError(RuntimeError):
+    def __init__(self, code, message, status=None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+def _gateway_loopback_url(url):
+    """Only loopback http upstreams: the forwarded bearer token must
+    never be sendable to a remote or attacker-chosen host."""
+    try:
+        u = urlparse(url or "")
+    except Exception:
+        return None
+    if u.scheme != "http" or u.username or u.password or u.query \
+            or u.fragment:
+        return None
+    if (u.hostname or "").lower() not in ("127.0.0.1", "::1", "localhost"):
+        return None
+    if u.path not in ("/v1/mcp", "/v1/mcp/"):
+        return None
+    return url.rstrip("/")
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+class IntelligenceGateway:
+    """Aggregates/routes intel_* tools to the internal service.
+
+    transport(url, payload_dict, token, timeout) -> (status, body_dict)
+    is injectable for tests; the default transport is bounded,
+    redirect-free and never logs the token."""
+
+    def __init__(self, enabled=False, url=INTELLIGENCE_GATEWAY_DEFAULT_URL,
+                 timeout=5.0, cache_ttl=30.0, cooldown=15.0,
+                 transport=None, clock=None):
+        self.enabled = bool(enabled)
+        self.url = _gateway_loopback_url(url)
+        if self.enabled and not self.url:
+            # Misconfigured upstream: stay dark rather than risk
+            # forwarding a token anywhere unexpected.
+            self.enabled = False
+        self.timeout = min(max(float(timeout), 0.1), 30.0)
+        self.cache_ttl = min(max(float(cache_ttl), 0.0), 300.0)
+        self.cooldown = min(max(float(cooldown), 0.0), 300.0)
+        self._transport = transport or self._http_transport
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._cache = {}          # scope-key -> (expires_at, tools)
+        self._down_until = 0.0
+
+    @classmethod
+    def from_env(cls):
+        def _f(name, default):
+            try:
+                return float(os.environ.get(name, default))
+            except (TypeError, ValueError):
+                return default
+        return cls(
+            enabled=_env_flag("PROJECTSHEETS_INTELLIGENCE_GATEWAY_ENABLED"),
+            url=os.environ.get("PROJECTSHEETS_INTELLIGENCE_URL",
+                               INTELLIGENCE_GATEWAY_DEFAULT_URL),
+            timeout=_f("PROJECTSHEETS_INTELLIGENCE_TIMEOUT", 5.0),
+            cache_ttl=_f("PROJECTSHEETS_INTELLIGENCE_CACHE_TTL", 30.0),
+            cooldown=_f("PROJECTSHEETS_INTELLIGENCE_COOLDOWN", 15.0))
+
+    def _http_transport(self, url, payload, token, timeout):
+        data = json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method="POST")
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                raw = resp.read(INTELLIGENCE_GATEWAY_MAX_RESPONSE + 1)
+        except urllib.error.HTTPError as e:
+            status = e.code
+            raw = e.read(INTELLIGENCE_GATEWAY_MAX_RESPONSE + 1)
+        if len(raw) > INTELLIGENCE_GATEWAY_MAX_RESPONSE:
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence response too large", status=status)
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        return status, body if isinstance(body, dict) else {}
+
+    def _call_upstream(self, payload, token):
+        now = self._clock()
+        with self._lock:
+            down = now < self._down_until
+        if down:
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence service temporarily unavailable")
+        try:
+            status, body = self._transport(self.url, payload, token,
+                                           self.timeout)
+        except IntelligenceGatewayError:
+            self._mark_down()
+            raise
+        except Exception:
+            self._mark_down()
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence service unreachable")
+        if status in (401, 403):
+            # Auth/scope decision by Intelligence (e.g. legacy-scope
+            # token without projectsheets:read): not an outage, do not
+            # trip the circuit breaker, never echo upstream body/token.
+            raise IntelligenceGatewayError(
+                "insufficient_scope",
+                "intelligence requires a fresh consent with "
+                "projectsheets:read/write scopes", status=status)
+        if status != 200 or not isinstance(body, dict):
+            self._mark_down()
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence service unavailable", status=status)
+        with self._lock:
+            self._down_until = 0.0
+        return body
+
+    def _mark_down(self):
+        with self._lock:
+            self._down_until = self._clock() + self.cooldown
+            self._cache.clear()
+
+    @staticmethod
+    def _valid_intel_tools(tools):
+        out, seen = [], set()
+        for t in tools if isinstance(tools, list) else []:
+            if not isinstance(t, dict):
+                continue
+            name = t.get("name")
+            if not isinstance(name, str) or not name.startswith("intel_") \
+                    or name in seen or name in TOOL_SPECS:
+                continue
+            if not isinstance(t.get("inputSchema"), dict):
+                continue
+            seen.add(name)
+            out.append(t)
+        return out
+
+    def list_tools(self, token, scope):
+        """Upstream intel_* catalog, cached per scope. Raises
+        IntelligenceGatewayError on any failure (caller degrades)."""
+        key = scope or ""
+        now = self._clock()
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit and hit[0] > now:
+                return list(hit[1])
+        body = self._call_upstream(
+            {"jsonrpc": "2.0", "id": "gateway-tools-list",
+             "method": "tools/list", "params": {}}, token)
+        result = body.get("result") or {}
+        tools = self._valid_intel_tools(result.get("tools"))
+        if not tools:
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence returned no intel_* tools")
+        with self._lock:
+            self._cache[key] = (now + self.cache_ttl, list(tools))
+        return tools
+
+    def call_tool(self, payload, token):
+        """Forward one tools/call JSON-RPC payload verbatim (id kept)."""
+        body = self._call_upstream(payload, token)
+        if "result" not in body and "error" not in body:
+            raise IntelligenceGatewayError(
+                "intelligence_unavailable",
+                "intelligence returned an invalid MCP response")
+        return body
+
+_GATEWAY = None
+_GATEWAY_CONFIG = None
+
+def intelligence_gateway():
+    """Process-wide gateway, rebuilt only when env config changes."""
+    global _GATEWAY, _GATEWAY_CONFIG
+    config = tuple(os.environ.get(k, "") for k in (
+        "PROJECTSHEETS_INTELLIGENCE_GATEWAY_ENABLED",
+        "PROJECTSHEETS_INTELLIGENCE_URL",
+        "PROJECTSHEETS_INTELLIGENCE_TIMEOUT",
+        "PROJECTSHEETS_INTELLIGENCE_CACHE_TTL",
+        "PROJECTSHEETS_INTELLIGENCE_COOLDOWN"))
+    if _GATEWAY is None or config != _GATEWAY_CONFIG:
+        _GATEWAY = IntelligenceGateway.from_env()
+        _GATEWAY_CONFIG = config
+    return _GATEWAY
+
+def _gateway_error_result(rid, exc):
+    structured = {"error": exc.code}
+    if exc.code == "insufficient_scope":
+        structured["required_scope"] = OAUTH_SCOPE_READ
+    return 200, _rpc_result(rid, {
+        "content": [{"type": "text", "text": str(exc)}],
+        "structuredContent": structured, "isError": True})
+
+def mcp_handle(board, agent, payload, scope=None, token=None,
+               gateway=None):
     """Streamable-HTTP MCP JSON-RPC 2.0. Returns (http_status, body|None).
     Auth is enforced by the HTTP layer before this is called."""
     if isinstance(payload, list):  # JSON-RPC batch (older clients)
@@ -3938,7 +4157,8 @@ def mcp_handle(board, agent, payload, scope=None):
             return 200, _rpc_error(None,-32600,"invalid request: empty batch")
         out=[]
         for item in payload:
-            _, resp = mcp_handle(board, agent, item, scope=scope)
+            _, resp = mcp_handle(board, agent, item, scope=scope,
+                                 token=token, gateway=gateway)
             if resp is not None: out.append(resp)
         return (202, None) if not out else (200, out)
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" \
@@ -3951,6 +4171,9 @@ def mcp_handle(board, agent, payload, scope=None):
         return 200, _rpc_error(rid,-32602,"params must be an object")
     if method.startswith("notifications/"):
         return 202, None
+    gw = intelligence_gateway() if gateway is None else gateway
+    if gw is False or not getattr(gw, "enabled", False):
+        gw = None
     if method in ("initialize", "server/discover"):
         requested = params.get("protocolVersion")
         version = requested if requested in MCP_PROTOCOL_VERSIONS \
@@ -3960,18 +4183,56 @@ def mcp_handle(board, agent, payload, scope=None):
             "supportedVersions": MCP_PROTOCOL_VERSIONS,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": MCP_SERVER_INFO,
-            "instructions": MCP_INSTRUCTIONS,
+            "instructions": MCP_INSTRUCTIONS + (
+                " Intelligence tools (intel_*) are aggregated into "
+                "this same catalog and routed to the internal "
+                "Intelligence service; same consent, scopes and "
+                "project grants apply." if gw else ""),
             "resultType": "complete"})
     if method == "ping":
         return 200, _rpc_result(rid, {})
     if method == "tools/list":
         tools = mcp_tools_list()
+        if gw is not None:
+            try:
+                tools = tools + gw.list_tools(token, scope)
+            except IntelligenceGatewayError:
+                pass  # degrade: board catalog stays fully usable
         if not scope_allows_write(scope):
-            tools = [t for t in tools if t["name"] in READ_ONLY_TOOLS]
+            tools = [t for t in tools
+                     if t["name"] in READ_ONLY_TOOLS
+                     or (t["name"].startswith("intel_")
+                         and (t.get("annotations") or {}).get(
+                             "readOnlyHint") is True)]
         return 200, _rpc_result(rid, {"tools": tools,
                                       "resultType": "complete"})
     if method == "tools/call":
         name = params.get("name"); arguments = params.get("arguments") or {}
+        if gw is not None and isinstance(name, str) \
+                and name.startswith("intel_"):
+            if not scope_allows_write(scope):
+                # Read-only token: only catalog-proven read tools pass;
+                # Intelligence re-checks scope/grants upstream anyway.
+                try:
+                    catalog = {t["name"]: t
+                               for t in gw.list_tools(token, scope)}
+                except IntelligenceGatewayError as exc:
+                    return _gateway_error_result(rid, exc)
+                tool = catalog.get(name)
+                if not tool or (tool.get("annotations") or {}).get(
+                        "readOnlyHint") is not True:
+                    msg = ("insufficient_scope: read-only token; write "
+                           "tools need projectsheets:write (fresh consent)")
+                    return 200, _rpc_result(rid, {
+                        "content": [{"type": "text", "text": msg}],
+                        "structuredContent": {
+                            "error": "insufficient_scope",
+                            "required_scope": OAUTH_SCOPE_WRITE},
+                        "isError": True})
+            try:
+                return 200, gw.call_tool(payload, token)
+            except IntelligenceGatewayError as exc:
+                return _gateway_error_result(rid, exc)
         if name not in TOOL_SPECS:
             return 200, _rpc_error(rid,-32602,f"unknown tool {name}")
         if name not in READ_ONLY_TOOLS and not scope_allows_write(scope):
@@ -6277,7 +6538,7 @@ class H(BaseHTTPRequestHandler):
             self._send_cors()
             self.end_headers(); self.wfile.write(data); return
         if isinstance(body,dict) and body.get("jsonrpc")=="2.0" or isinstance(body,list):
-            status,resp=mcp_handle(BOARD,agent,body,scope=BOARD.token_scope(token))
+            status,resp=mcp_handle(BOARD,agent,body,scope=BOARD.token_scope(token),token=token)
             if resp is None:
                 self.send_response(status); self.end_headers(); return
             return self._j(status,resp)

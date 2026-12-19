@@ -52,7 +52,7 @@ class Slice23Ui(unittest.TestCase):
         self.assertIn("critical priority", page)
         self.assertIn("High priority", page)
         self.assertIn("Urgent fix", page)
-        self.assertIn("Latest activity", page)
+        self.assertIn("At a glance", page)
         self.assertIn("Slice deployed", page)
         self.assertIn('aria-current="page"', page)
         self.assertIn('name="viewport"', page)

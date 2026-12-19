@@ -176,7 +176,7 @@ class ApprovalGateClose(unittest.TestCase):
         self.assertIn(f"#{self.g2} Old gate two", html)
         self.assertNotIn(f"#{self.g3} Unnamed gate", html)
         self.assertIn("board_close_gate_entries", TOOL_SPECS)
-        self.assertEqual(45, len(TOOL_SPECS))
+        self.assertEqual(47, len(TOOL_SPECS))
 
 
 if __name__ == "__main__":

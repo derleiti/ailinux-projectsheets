@@ -6601,21 +6601,19 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Location",url)
         self._oauth_headers(); self.end_headers()
     def _oauth_headers(self, form_action_origin=""):
-        # Consent form submits to ProjectSheets itself and to the
-        # AILinux WordPress proof page; after the decision it redirects
-        # to the client's validated callback origin, which CSP
-        # form-action must also allow or the browser silently blocks
-        # the redirect (live bug 2026-12-18 12:15 CET, ChatGPT).
-        # Keep form-action narrow: exactly that one origin, no
-        # blanket https:. Apache must not intersect this with the
-        # global snippet CSP on /oauth/consent (vhost unsets it there).
-        # COOP allow-popups keeps the OAuth popup flow working.
-        extra = f" {form_action_origin}" if form_action_origin else ""
+        # Consent form-action must cover the WHOLE redirect chain:
+        # decide-session POST -> client callback -> that client's own
+        # further hops (live bug 2026-12-19 15:36 CET: POST arrived,
+        # 302 issued, Chrome blocked a later hop beyond
+        # agent.meta.ai, Approve looked dead). An origin list cannot
+        # enumerate other parties' chains, so consent uses
+        # form-action 'self' https: (same pattern as the WordPress
+        # proof page, slice 10). Everything else stays strict:
+        # default-src 'none', script-src 'none', no unsafe-inline.
+        # form_action_origin kept for call-site compatibility.
         self.send_header("Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; "
-            "form-action 'self' https://projectsheets.ailinux.me "
-            "https://ailinux.me "
-            f"https://login.ailinux.me{extra}; "
+            "form-action 'self' https:; "
             "script-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Cross-Origin-Opener-Policy","same-origin-allow-popups")

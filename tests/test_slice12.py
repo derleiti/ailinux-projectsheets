@@ -107,7 +107,7 @@ class Slice12Http(unittest.TestCase):
         self.assertEqual(302, status)
         loc = urlparse(headers["Location"])
         self.assertEqual("login.ailinux.me", loc.netloc)
-        self.assertIn("https://login.ailinux.me",
+        self.assertIn("form-action 'self' https:;",
                       headers["Content-Security-Policy"])
         # bad CSRF: no redirect to portal
         status, headers, _ = self.post("/oauth/consent/login-start", {

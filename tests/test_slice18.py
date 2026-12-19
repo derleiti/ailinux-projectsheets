@@ -166,9 +166,8 @@ class Slice18Http(unittest.TestCase):
         self.assertIn(name, page)
         self.assertIn(urlparse(redirect).hostname, page)
         self.assertIn("belong to the AILinux account", page)
-        # CSP form-action carries exactly this callback origin.
-        self.assertIn(f"{urlparse(redirect).scheme}://"
-                      f"{urlparse(redirect).netloc}",
+        # CSP form-action https: covers callback + further hops.
+        self.assertIn("form-action 'self' https:;",
                       headers.get("Content-Security-Policy", ""))
         # AILinux login (signed assertion fixture), then approve own.
         csrf = self.board.consent_csrf_token(rid)

@@ -150,7 +150,7 @@ MCP_INSTRUCTIONS = (
     "board_close_gate_entries with evidence; no other approval type "
     "closes gates.")
 
-STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit"]
+STANDARD_SHEETS = ["ziele","status","todo","design","implementierung","chat","folgeprompts","audit","done"]
 STATUSES = {"offen","in_queue","geclaimt","in_arbeit","blockiert","erledigt","verworfen"}
 PRIORITIES = {"niedrig","normal","hoch","kritisch"}
 CLAIM_TTL = 15*60
@@ -694,6 +694,14 @@ class Board:
                         ("revoked_reason","TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE oauth_tokens ADD COLUMN {col} {ddl}")
+        # Entry 339: done sheet for existing projects; closed entries
+        # (erledigt/verworfen) move into it. Idempotent, runs on start.
+        for row in self.db.execute("SELECT id FROM projects").fetchall():
+            self.db.execute("INSERT OR IGNORE INTO sheets VALUES(?,?)",
+                            (row[0], "done"))
+        self.db.execute(
+            "UPDATE entries SET sheet='done' "
+            "WHERE status IN ('erledigt','verworfen') AND sheet!='done'")
         self.db.commit()
         if self.github_app_enabled:
             with self.lock:
@@ -986,6 +994,8 @@ class Board:
         with self.lock:
             if status=="offen":
                 self.db.execute("UPDATE entries SET status=?,assigned_agent='',assigned_at=NULL,assigned_source='',version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
+            elif status=="erledigt":
+                self.db.execute("UPDATE entries SET status=?,sheet='done',version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
             else:
                 self.db.execute("UPDATE entries SET status=?,version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
             if status in ("erledigt","verworfen"):
@@ -5366,7 +5376,8 @@ UI_TABS = [("overview", "Overview"), ("approvals", "Approvals"),
            ("ziele", "Goals"), ("design", "Design"),
            ("implementierung", "Implementation"),
            ("folgeprompts", "Prompts"), ("chat", "Chat"),
-           ("audit", "Audit"), ("source", "Source code"),
+           ("audit", "Audit"), ("done", "Done"),
+           ("source", "Source code"),
            ("connect", "Connect AI"), ("settings", "Settings")]
 UI_TAB_KEYS = {k for k, _ in UI_TABS}
 OPEN_STATUSES = ("offen", "in_queue", "geclaimt", "in_arbeit", "blockiert")

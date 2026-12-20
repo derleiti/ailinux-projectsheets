@@ -51,7 +51,13 @@ AUTONOMOUS_TOOLS = frozenset({
     "board_budget_status", "board_auto_reprompt_status",
     "board_scheduler_status", "source_status", "source_tree",
     "source_file", "board_list_approvals", "board_get_approval",
-    # board-internal care (no external effect)
+    # board-internal care (no external effect). B4 verified in
+    # app.py Board.chat_post: DB insert + audit + budget only, no
+    # mail/webhook/network side effect, so board_chat_post stays
+    # autonomous. board_set_status is destructiveHint (can close
+    # entries) yet autonomous by decision: gate entries close only
+    # by the owner, done needs evidence, no external/cost effect;
+    # the catalog test pins this as the single destructive overlap.
     "board_ack_brief", "board_create_entry", "board_update_entry",
     "board_add_evidence", "board_set_status", "board_claim",
     "board_assign_entry", "board_heartbeat", "board_release_claim",
@@ -93,6 +99,14 @@ PASS_STATUSES = ("active", "revoked", "rotated")
 EVENT_ACTIONS = ("created", "revoked", "rotated", "verified",
                  "verify_failed")
 MAX_AGENT_ID_LENGTH = 200
+# B2 (Mistral review): verify appends an audit event, so it is
+# rate-limited per token-bound actor and the event log is capped.
+# Rate-limited calls fail closed and append nothing, so the limit
+# itself cannot grow the table. Retention prunes by age and count;
+# normal deletes stay blocked by the append-only trigger.
+VERIFY_RATE_LIMIT_PER_MINUTE = 30
+EVENT_RETENTION_DAYS = 90
+EVENT_MAX_ROWS = 100_000
 
 
 def classify_action(tool_name):
@@ -138,11 +152,31 @@ def ensure_tables(conn):
       detail TEXT DEFAULT '');
     CREATE INDEX IF NOT EXISTS agent_pass_event_pass
       ON agent_pass_events(pass_id,id);
+    CREATE INDEX IF NOT EXISTS agent_pass_event_actor_ts
+      ON agent_pass_events(actor,ts);
+    CREATE INDEX IF NOT EXISTS agent_pass_event_ts
+      ON agent_pass_events(ts);
+    CREATE TABLE IF NOT EXISTS agent_pass_retention(
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      cutoff REAL, max_delete_id INTEGER);
     CREATE TRIGGER IF NOT EXISTS agent_pass_events_no_update
       BEFORE UPDATE ON agent_pass_events
       BEGIN SELECT RAISE(ABORT,'agent_pass_events append-only'); END;
-    CREATE TRIGGER IF NOT EXISTS agent_pass_events_no_delete
+    """)
+    # Retention-aware delete guard: replaces the unconditional
+    # append-only delete trigger from the first A1 draft. A delete
+    # passes only while prune_events() has armed the guard row for
+    # exactly the rows it may remove (older than cutoff, or beyond
+    # the row cap); every other delete still aborts.
+    conn.execute(
+        "DROP TRIGGER IF EXISTS agent_pass_events_no_delete")
+    conn.execute("""
+    CREATE TRIGGER agent_pass_events_no_delete
       BEFORE DELETE ON agent_pass_events
+      WHEN NOT EXISTS(
+        SELECT 1 FROM agent_pass_retention WHERE id=1 AND (
+          (cutoff IS NOT NULL AND OLD.ts < cutoff) OR
+          (max_delete_id IS NOT NULL AND OLD.id <= max_delete_id)))
       BEGIN SELECT RAISE(ABORT,'agent_pass_events append-only'); END;
     """)
 
@@ -248,6 +282,45 @@ def get_pass(conn, requester, agent_id):
     return _pass_dict(row)
 
 
+def prune_events(conn, now=None, retention_days=EVENT_RETENTION_DAYS,
+                 max_rows=EVENT_MAX_ROWS):
+    """Retention cap for the audit log (B2). Deletes events older
+    than retention_days and, beyond max_rows, the oldest excess.
+    Arms the retention guard only for this delete, then disarms;
+    caller commits. Returns rows deleted."""
+    ts = time.time() if now is None else now
+    cutoff = ts - retention_days * 86400
+    count = conn.execute(
+        "SELECT COUNT(*) FROM agent_pass_events").fetchone()[0]
+    max_delete_id = None
+    if count > max_rows:
+        row = conn.execute(
+            "SELECT id FROM agent_pass_events ORDER BY id"
+            " LIMIT 1 OFFSET ?", (count - max_rows - 1,)).fetchone()
+        max_delete_id = row[0] if row else None
+    before = conn.total_changes
+    conn.execute(
+        "INSERT OR REPLACE INTO agent_pass_retention"
+        "(id,cutoff,max_delete_id) VALUES(1,?,?)",
+        (cutoff, max_delete_id))
+    try:
+        conn.execute(
+            "DELETE FROM agent_pass_events WHERE ts<? OR"
+            " (? IS NOT NULL AND id<=?)",
+            (cutoff, max_delete_id, max_delete_id))
+    finally:
+        conn.execute("DELETE FROM agent_pass_retention WHERE id=1")
+    return conn.total_changes - before - 2  # guard insert+delete
+
+
+def _verify_rate_limited(conn, requester, ts):
+    recent = conn.execute(
+        "SELECT COUNT(*) FROM agent_pass_events WHERE actor=?"
+        " AND action IN ('verified','verify_failed') AND ts>?",
+        (str(requester)[:MAX_AGENT_ID_LENGTH], ts - 60)).fetchone()[0]
+    return recent >= VERIFY_RATE_LIMIT_PER_MINUTE
+
+
 def verify_pass(conn, requester, agent_id, now=None):
     """Online revocation check (condition 3): fresh DB read on every
     call, no cache. Unknown, foreign, revoked and rotated passes all
@@ -255,12 +328,19 @@ def verify_pass(conn, requester, agent_id, now=None):
     The audit event append is the only write, and it changes no
     pass state."""
     _validate_agent_id(agent_id)
+    ts = time.time() if now is None else now
+    prune_events(conn, now=ts)
+    if _verify_rate_limited(conn, requester, ts):
+        conn.commit()  # persist retention only; append nothing
+        return {"agent_id": agent_id, "status": "rate_limited",
+                "verdict": "rate_limited_critical", "active": False,
+                "fail_closed": True}
     row = conn.execute(
         "SELECT * FROM agent_passes WHERE agent_id=?",
         (agent_id,)).fetchone()
     if row is None or not _visible(requester, row):
         _log_event(conn, None, requester, "verify_failed",
-                   f"unknown agent_id={agent_id}", now=now)
+                   f"unknown agent_id={agent_id}", now=ts)
         conn.commit()
         return {"agent_id": agent_id, "status": "unknown",
                 "verdict": "unknown_critical", "active": False,
@@ -269,7 +349,7 @@ def verify_pass(conn, requester, agent_id, now=None):
     active = status == "active"
     _log_event(conn, row["id"], requester,
                "verified" if active else "verify_failed",
-               f"status={status} serial={row['serial']}", now=now)
+               f"status={status} serial={row['serial']}", now=ts)
     conn.commit()
     result = _pass_dict(row)
     result.update({

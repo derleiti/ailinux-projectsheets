@@ -7,8 +7,9 @@ import unittest
 
 import agent_pass
 from agent_pass import classify_action
-from app import (AGENT_PASS_TOOL_SPECS, Board, READ_ONLY_TOOLS,
-                 TOOL_SPECS, mcp_handle, mcp_tools_list, tool_dispatch)
+from app import (AGENT_PASS_TOOL_SPECS, Board, DESTRUCTIVE_TOOLS,
+                 READ_ONLY_TOOLS, TOOL_SPECS, _tool_known,
+                 mcp_handle, mcp_tools_list, tool_dispatch)
 
 OWNER = "admin@ailinux.me"
 BRUMO = "admin@ailinux.me::agent-meta-ai-zombie"
@@ -217,6 +218,112 @@ class AgentPassDark(unittest.TestCase):
                      "BOARD_WHOAMI", "board_whoami "):
             self.assertEqual("critical", classify_action(name),
                              repr(name))
+
+    # -- B2: rate limit + retention ---------------------------------
+    def test_verify_rate_limit_fails_closed_without_growth(self):
+        limit = agent_pass.VERIFY_RATE_LIMIT_PER_MINUTE
+        for _ in range(limit):
+            verdict = tool_dispatch(
+                self.on, BRUMO, "board_agent_pass_verify",
+                {"agent_id": "admin@ailinux.me::nobody"})
+            self.assertEqual("unknown_critical", verdict["verdict"])
+        before = self.on.db.execute(
+            "SELECT COUNT(*) FROM agent_pass_events").fetchone()[0]
+        blocked = tool_dispatch(self.on, BRUMO,
+                                "board_agent_pass_verify",
+                                {"agent_id": BRUMO})
+        self.assertEqual("rate_limited_critical", blocked["verdict"])
+        self.assertFalse(blocked["active"])
+        self.assertTrue(blocked["fail_closed"])
+        # The blocked call appends nothing: no unbounded growth.
+        self.assertEqual(before, self.on.db.execute(
+            "SELECT COUNT(*) FROM agent_pass_events").fetchone()[0])
+        # A different actor is not limited by Brumo's window.
+        other = tool_dispatch(self.on, NOVA,
+                              "board_agent_pass_verify",
+                              {"agent_id": BRUMO})
+        self.assertTrue(other["active"])
+
+    def test_event_retention_age_and_cap(self):
+        import time as _time
+        now = _time.time()
+        old = now - (agent_pass.EVENT_RETENTION_DAYS + 1) * 86400
+        for ts in (old, old + 1, now):
+            agent_pass._log_event(self.on.db, None, BRUMO,
+                                  "verify_failed", "retention", now=ts)
+        self.on.db.commit()
+        deleted = agent_pass.prune_events(self.on.db, now=now)
+        self.on.db.commit()
+        self.assertEqual(2, deleted)
+        kept = [r[0] for r in self.on.db.execute(
+            "SELECT ts FROM agent_pass_events WHERE detail='retention'")]
+        self.assertEqual([now], kept)
+        # Cap: keep only the newest max_rows events overall.
+        for i in range(10):
+            agent_pass._log_event(self.on.db, None, BRUMO,
+                                  "verify_failed", f"cap{i}", now=now)
+        self.on.db.commit()
+        agent_pass.prune_events(self.on.db, now=now, max_rows=5)
+        self.on.db.commit()
+        self.assertEqual(5, self.on.db.execute(
+            "SELECT COUNT(*) FROM agent_pass_events").fetchone()[0])
+        # Direct delete still append-only blocked outside retention.
+        with self.assertRaises(Exception):
+            self.on.db.execute("DELETE FROM agent_pass_events")
+        self.on.db.rollback()
+
+    def test_rotated_and_malformed_and_missing_arg(self):
+        agent_pass.insert_pass_fixture(
+            self.on.db, "admin@ailinux.me::rotated", OWNER,
+            status="rotated", serial=2)
+        verdict = tool_dispatch(
+            self.on, BRUMO, "board_agent_pass_verify",
+            {"agent_id": "admin@ailinux.me::rotated"})
+        self.assertEqual("rotated_critical", verdict["verdict"])
+        self.assertTrue(verdict["fail_closed"])
+        for bad in (None, 42, "", "x" * 201):
+            _, resp = mcp_handle(
+                self.on, BRUMO,
+                rpc("tools/call",
+                    {"name": "board_agent_pass_verify",
+                     "arguments": {"agent_id": bad}}),
+                gateway=False)
+            self.assertTrue(resp["result"]["isError"], repr(bad))
+        _, resp = mcp_handle(
+            self.on, BRUMO,
+            rpc("tools/call", {"name": "board_agent_pass_verify",
+                               "arguments": {}}),
+            gateway=False)
+        self.assertTrue(resp["result"]["isError"])
+
+    def test_foreign_verify_event_has_no_pass_id(self):
+        tool_dispatch(self.on, FOREIGN, "board_agent_pass_verify",
+                      {"agent_id": BRUMO})
+        row = self.on.db.execute(
+            "SELECT pass_id,action FROM agent_pass_events"
+            " WHERE actor=? ORDER BY id DESC LIMIT 1",
+            (FOREIGN,)).fetchone()
+        self.assertIsNone(row[0])
+        self.assertEqual("verify_failed", row[1])
+
+    def test_catalog_classification_consistency(self):
+        # Every catalog tool classifies; the only destructiveHint
+        # tool that stays autonomous is the documented B4 decision.
+        overlap = {name for name in TOOL_SPECS
+                   if classify_action(name) == "autonomous"
+                   and name in DESTRUCTIVE_TOOLS}
+        self.assertEqual({"board_set_status"}, overlap)
+        for name in AGENT_PASS_TOOL_SPECS:
+            self.assertEqual("autonomous", classify_action(name))
+
+    def test_tool_known_gate_both_paths(self):
+        # B7: one getattr gate for MCP and legacy dispatch.
+        for name in PASS_TOOLS:
+            self.assertFalse(_tool_known(name, self.off))
+            self.assertTrue(_tool_known(name, self.on))
+        self.assertTrue(_tool_known("board_whoami", self.off))
+        self.assertFalse(_tool_known("nope", self.on))
+        self.assertFalse(_tool_known(None, self.on))
 
     # -- migration / rollback ---------------------------------------
     def test_migration_idempotent_and_rollback_flag_off(self):

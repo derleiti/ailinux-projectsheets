@@ -351,6 +351,80 @@ Activation (separate owner Go): deploy dark, set the flag in the
 service environment, restart, then live-verify `tools/list`,
 `board_whoami` and one `intel_doc_search` with a fresh consent.
 
+## GitHub App onboarding (Slice 1, dark by default)
+
+A ProjectSheets user can connect a GitHub account or organisation once
+via a dedicated **GitHub App** (working name `AILinux ProjectSheets`,
+app owner `derleiti`). This is deliberately not a PAT and not an OAuth
+app with a broad `repo` scope: the app is installed per account, the
+installer/org admin selects the repositories (default recommendation:
+only selected repositories, not all), and ProjectSheets receives
+short-lived installation tokens (1 hour, RAM cache only).
+
+Slice 1 only connects, verifies, lists and locally disconnects
+installations (`GET /github`, `GET /github/connect`,
+`GET /github/setup`, `POST /github/disconnect`). Connecting creates
+**no agent grants** and imports nothing; agents still only see
+projects with their own grant. Importing private/org repositories and
+private mirror sync are Slice 2, webhook processing and revocation
+states are Slice 3. The webhook endpoint (`POST /github/webhook`)
+already exists dark: the HMAC-SHA256 signature is checked, a valid
+delivery is answered `202` and discarded unprocessed, an invalid one
+`401`. Disconnecting only unlinks ProjectSheets locally; it deletes
+nothing on GitHub and no projects or data here. Permissions are
+read-only: **Metadata read** and **Contents read** (no write, no
+administration, no secrets/actions/workflows/members).
+
+Everything is behind `PROJECTSHEETS_GITHUB_APP_ENABLED` (default
+off). With the flag off there is no GitHub UI and every `/github*`
+route answers `404`, exactly like an unknown path. Rollback is flag
+off (data stays); the code can additionally be rolled back to the
+previous commit.
+
+### Manual app registration (Markus, in the browser)
+
+The app registration and the private key are a manual owner step; the
+key must never be pasted into a chat.
+
+1. On GitHub, as `derleiti`: Settings → Developer settings → GitHub
+   Apps → New GitHub App.
+2. Name: `AILinux ProjectSheets` (must be globally unique on GitHub;
+   keep an alternative ready). Homepage URL:
+   `https://projectsheets.ailinux.me`.
+3. Setup URL: `https://projectsheets.ailinux.me/github/setup`
+   (enable "Redirect on update" so repo-selection changes also return
+   there). Webhook URL:
+   `https://projectsheets.ailinux.me/github/webhook`, set a webhook
+   secret (long random value, only for the server env below).
+4. Repository permissions: Metadata = Read-only, Contents =
+   Read-only. Nothing else. Subscribe to events: `Installation` and
+   `Installation repositories` (processing arrives in Slice 3; until
+   then deliveries are signature-checked and discarded).
+5. "Where can this GitHub App be installed?": Any account (so both
+   `derleiti` and the `TwinWeave-AI` organisation can install it).
+6. Create the app, note the App ID and the app slug (from the app
+   URL), then "Generate a private key" and store the downloaded
+   `.pem` file only on the server, outside the webroot, mode `0600`.
+7. Set the service environment (never commit these values):
+   `PROJECTSHEETS_GITHUB_APP_ID`,
+   `PROJECTSHEETS_GITHUB_APP_SLUG`,
+   `PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH` (preferred, file mode
+   `0600`; alternatively `PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY`),
+   `PROJECTSHEETS_GITHUB_APP_WEBHOOK_SECRET`, and
+   `PROJECTSHEETS_GITHUB_APP_STATE_SECRET` (long random value; if
+   unset, the existing WordPress proof/session secret is used as
+   fallback — with neither set, enabling the flag is an honest
+   configuration error, never a weak default).
+8. Deploy dark first, then set
+   `PROJECTSHEETS_GITHUB_APP_ENABLED=1` and restart. Sign in on
+   projectsheets.ailinux.me, open **GitHub**, connect the `derleiti`
+   account first (select only the intended repositories), verify the
+   installation shows as active, then repeat for the `TwinWeave-AI`
+   organisation (coordinate the repository selection with Marcel).
+9. Key rotation: generate a new private key in the GitHub App
+   settings, replace the server file/env, restart, verify a connect
+   or token fetch, then delete the old key on GitHub.
+
 ## Agent-Pass Slice A1 (registry dark, off by default)
 
 Owner-signed agent identity (board entry 307): agents stay autonomous
@@ -361,8 +435,9 @@ model plus read-only verification (`agent_pass.py`, docs in
 (default) the board is exactly the pre-A1 board (45 tools, approvals
 unchanged); with it on, three read tools appear
 (`board_agent_pass_list/get/verify`, verify always fresh from the DB,
-unknown/revoked fail closed) and still no write path, no signature
-check, no codes, no passkey. Classification is fail-closed:
-`classify_action` knows an exact autonomous allowlist, everything else
-(unknown tools, merge/deploy/delete/cost/external posting) is
-critical. Rollback is flag off; the additive tables stay.
+rate-limited per actor, unknown/revoked/rotated fail closed) and
+still no write path, no signature check, no codes, no passkey.
+Classification is fail-closed: `classify_action` knows an exact
+autonomous allowlist, everything else (unknown tools,
+merge/deploy/delete/cost/external posting) is critical. Rollback is
+flag off; the additive tables stay.

@@ -54,7 +54,12 @@ With the flag on, three read tools appear — and no write path:
   (condition 3). Unknown, foreign, revoked and rotated fail closed
   (`*_critical`, `fail_closed: true`); only a visible active pass
   verifies. The append-only audit event is the only write and changes
-  no pass state.
+  no pass state. Verify is rate-limited per token-bound actor
+  (30/minute, Mistral B2): rate-limited calls fail closed
+  (`rate_limited_critical`) and append nothing, so the limit cannot
+  grow the table. The event log is retention-capped (90 days and
+  100,000 rows, oldest pruned first); direct deletes stay blocked
+  by the append-only trigger outside the retention guard.
 
 There is deliberately **no** issue/revoke/rotate tool in A1, no owner
 signature check, no codes, no passkey, no platform claim, and no
@@ -72,7 +77,15 @@ any tool or route, rejects private-key material).
   vault per platform.
 - `agent_pass_events(id, pass_id FK, ts, actor,
   action CHECK(created|revoked|rotated|verified|verify_failed),
-  detail)` — append-only audit (triggers, like `audit`), no secrets.
+  detail)` — append-only audit (triggers, like `audit`), no secrets;
+  retention guard table `agent_pass_retention` arms only the
+  age/cap prune in `prune_events()`.
+- B4 boundary, verified in `app.py`: `board_chat_post` is internal
+  only (DB insert + audit + budget, no mail/webhook/network), so it
+  stays autonomous. `board_set_status` carries destructiveHint yet
+  stays autonomous by decision (gate entries owner-only, done needs
+  evidence, no external/cost effect); a catalog test pins it as the
+  single destructive/autonomous overlap.
 
 ### Classification
 

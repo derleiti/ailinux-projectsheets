@@ -212,6 +212,133 @@ WEB_SESSION_COOKIE = "ps_session"
 def _b64url_decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
+# GitHub App onboarding (Slice 1, dark by default). A dedicated GitHub
+# App installation per user/org; no PAT, no token field, no grants are
+# created by connecting. Slice 1 only connects/verifies/disconnects an
+# installation and provides the server-side token service for later
+# slices. Webhooks are registered dark: signature checked, then the
+# delivery is discarded unprocessed until Slice 3.
+GITHUB_APP_STATE_TTL = 600
+GITHUB_APP_JWT_TTL = 600
+GITHUB_TOKEN_REFRESH_SKEW = 60
+GITHUB_API_BASE = "https://api.github.com"
+
+class GithubAppError(ValueError):
+    """GitHub App API/verification failure, message secret-free."""
+
+class GithubAppConfigError(RuntimeError):
+    """Flag on but required GitHub App config missing/invalid."""
+
+def _b64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+def _github_private_key_bytes(private_key, private_key_path):
+    if private_key_path:
+        try:
+            mode = os.stat(private_key_path).st_mode
+        except OSError:
+            raise GithubAppConfigError(
+                "GitHub App private key file is not readable "
+                "(PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH)")
+        if mode & 0o077:
+            raise GithubAppConfigError(
+                "GitHub App private key file must have mode 0600 "
+                "(PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH)")
+        try:
+            with open(private_key_path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            raise GithubAppConfigError(
+                "GitHub App private key file is not readable "
+                "(PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH)")
+    if private_key:
+        pem = str(private_key).strip()
+        if "\\n" in pem and "\n" not in pem:
+            pem = pem.replace("\\n", "\n")
+        return (pem + "\n").encode()
+    raise GithubAppConfigError(
+        "GitHub App private key missing: set "
+        "PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH (file mode 0600) "
+        "or PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY")
+
+def _github_rs256_sign(signing_input, private_key=None,
+                       private_key_path=None, _force_openssl=False):
+    """RS256 signature without a new dependency: use the already
+    installed cryptography library when present, else the openssl
+    CLI with the key in a 0600 temp file. Key material never appears
+    in errors, logs or argv."""
+    key_bytes = _github_private_key_bytes(private_key, private_key_path)
+    if not _force_openssl:
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+        except ImportError:
+            pass
+        else:
+            try:
+                key = serialization.load_pem_private_key(
+                    key_bytes, password=None)
+                return key.sign(signing_input, padding.PKCS1v15(),
+                                hashes.SHA256())
+            except Exception:
+                raise GithubAppConfigError(
+                    "GitHub App private key could not be used for RS256")
+    # openssl fallback (also the path when cryptography is absent).
+    with tempfile.TemporaryDirectory() as tmp:
+        key_file = os.path.join(tmp, "key.pem")
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, key_bytes)
+        finally:
+            os.close(fd)
+        try:
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", key_file],
+                input=signing_input, capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            raise GithubAppConfigError(
+                "GitHub App private key could not be used for RS256 "
+                "(openssl unavailable)")
+        if proc.returncode != 0 or not proc.stdout:
+            raise GithubAppConfigError(
+                "GitHub App private key could not be used for RS256")
+        return proc.stdout
+
+def _github_api_request(method, path, bearer, body=None):
+    """One GitHub API call, fixed host, no redirects, secret-free
+    errors. Bearer is an App JWT or installation token and is only
+    ever sent in the Authorization header to api.github.com."""
+    if not re.fullmatch(r"/app/installations/\d+(/access_tokens)?", path):
+        raise GithubAppError("GitHub API path not allowed")
+    data = None
+    headers = {"Accept": "application/vnd.github+json",
+               "Authorization": "Bearer " + bearer,
+               "User-Agent": "AILinux-ProjectSheets",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(GITHUB_API_BASE + path, data=data,
+                                 headers=headers, method=method)
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise GithubAppError("GitHub API redirect refused")
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=10) as resp:
+            payload = resp.read(1_000_000)
+    except urllib.error.HTTPError as e:
+        raise GithubAppError(f"GitHub API error: HTTP {e.code}")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise GithubAppError("GitHub API unreachable")
+    try:
+        result = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise GithubAppError("GitHub API returned an unexpected response")
+    if not isinstance(result, dict):
+        raise GithubAppError("GitHub API returned an unexpected response")
+    return result
+
 def _is_public_base_url(url=BASE_URL):
     host = (urlparse(url).hostname or "").lower()
     return bool(host) and host not in ("localhost", "127.0.0.1", "::1")
@@ -333,6 +460,11 @@ class Board:
                  wordpress_proof_secret=None, wordpress_site_url=None, login_portal_url=None, introspection_enabled=None,
                  introspection_clients=None, introspection_resources=None,
                  introspection_rate_per_minute=None,
+                 github_app_enabled=None, github_app_id=None,
+                 github_app_slug=None, github_app_private_key=None,
+                 github_app_private_key_path=None,
+                 github_app_webhook_secret=None,
+                 github_app_state_secret=None,
                  agent_pass_enabled=None):
         # Live gate: signed WordPress assertion (secret configured) or an
         # injected verifier callable for tests. Default neither = denied.
@@ -345,13 +477,47 @@ class Board:
             raise ValueError("login portal URL must be https")
         self.github_fetcher=None  # injectable for tests; None = live API
         # Agent-Pass A1 dark: registry + read-only verify only.
-        # Default OFF = exactly the pre-A1 board (45 tools, no
-        # agent-pass tools); flag ON adds three read tools and
-        # changes no authorization. Rollback is flag off.
+        # Default OFF = exactly the pre-A1 board; flag ON adds
+        # three read tools, changes no authorization. Rollback: off.
         self.agent_pass_enabled = (
             _env_flag("PROJECTSHEETS_AGENT_PASS_ENABLED")
             if agent_pass_enabled is None
             else bool(agent_pass_enabled))
+        # GitHub App onboarding Slice 1: dark unless the flag is on.
+        # Secrets come from env / constructor (tests) only, never DB.
+        self.github_app_enabled = (
+            _env_flag("PROJECTSHEETS_GITHUB_APP_ENABLED")
+            if github_app_enabled is None else bool(github_app_enabled))
+        self.github_app_id = str(
+            os.environ.get("PROJECTSHEETS_GITHUB_APP_ID", "")
+            if github_app_id is None else github_app_id).strip()
+        self.github_app_slug = str(
+            os.environ.get("PROJECTSHEETS_GITHUB_APP_SLUG", "")
+            if github_app_slug is None else github_app_slug).strip()
+        self.github_app_private_key = (
+            os.environ.get("PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY")
+            if github_app_private_key is None
+            else github_app_private_key)
+        self.github_app_private_key_path = str(
+            os.environ.get("PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH", "")
+            if github_app_private_key_path is None
+            else github_app_private_key_path).strip()
+        self.github_app_webhook_secret = (
+            (os.environ.get("PROJECTSHEETS_GITHUB_APP_WEBHOOK_SECRET")
+             or os.environ.get("PROJECTSHEETS_GITHUB_WEBHOOK_SECRET"))
+            if github_app_webhook_secret is None
+            else github_app_webhook_secret)
+        # State secret: dedicated env, else the existing WordPress
+        # proof/session secret. No local-dev fallback: flag on without
+        # any secret is an honest config error, never a weak default.
+        self.github_app_state_secret = (
+            (os.environ.get("PROJECTSHEETS_GITHUB_APP_STATE_SECRET")
+             or os.environ.get("PROJECTSHEETS_GITHUB_STATE_SECRET"))
+            if github_app_state_secret is None
+            else github_app_state_secret) or self.wordpress_proof_secret
+        self.github_app_api = None  # injectable for tests; None = live
+        self._github_token_cache = {}
+        self._github_token_lock = threading.Lock()
         self.introspection_enabled = (
             _env_flag("PROJECTSHEETS_INTROSPECTION_ENABLED")
             if introspection_enabled is None else bool(introspection_enabled))
@@ -539,8 +705,10 @@ class Board:
                 self.db.execute(f"ALTER TABLE oauth_tokens ADD COLUMN {col} {ddl}")
         agent_pass.ensure_tables(self.db)  # A1 additive, idempotent
         self.db.commit()
-    # Agent-Pass A1 read surface (tools exist only flag ON, see
-    # tool_dispatch/mcp_tools_list). No write path in A1.
+        if self.github_app_enabled:
+            with self.lock:
+                self._github_ensure_table(); self.db.commit()
+    # Agent-Pass A1 read surface (tools only flag ON). No write path.
     def agent_pass_list(self, agent):
         with self.lock:
             return agent_pass.list_passes(self.db, agent)
@@ -3400,6 +3568,303 @@ class Board:
         return {"agent":agent,"projects":[dict(r) for r in rows],"my_claims":claims,
                 "pending_approvals":pending,
                 "budget":self.budget_status(agent),"version":self.version}
+    # --- GitHub App onboarding Slice 1 (dark, flag-gated) ---
+    # Connecting an installation creates NO agent grants and imports
+    # nothing (Slice 2). Installation tokens live only in RAM cache.
+    def _github_ensure_table(self):
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS github_installations("
+            "id INTEGER PRIMARY KEY, installation_id INT UNIQUE NOT NULL,"
+            "account_login TEXT, account_type TEXT, account_id INT,"
+            "owner_user_id TEXT, permissions TEXT DEFAULT '{}',"
+            "repository_selection TEXT DEFAULT 'selected',"
+            "status TEXT DEFAULT 'active', created_at REAL,"
+            "updated_at REAL, last_verified_at REAL)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS github_installations_owner "
+            "ON github_installations(owner_user_id,status)")
+    def _github_require_enabled(self):
+        if not self.github_app_enabled:
+            raise KeyError("not_found")
+    def github_require_configured(self):
+        """Honest config error (env names only, never values) when the
+        flag is on but the App is not fully configured."""
+        self._github_require_enabled()
+        missing = []
+        if not self.github_app_id:
+            missing.append("PROJECTSHEETS_GITHUB_APP_ID")
+        if not self.github_app_slug or not re.fullmatch(
+                r"[a-z0-9][a-z0-9-]*", self.github_app_slug):
+            missing.append("PROJECTSHEETS_GITHUB_APP_SLUG")
+        if not self.github_app_private_key \
+                and not self.github_app_private_key_path:
+            missing.append("PROJECTSHEETS_GITHUB_APP_PRIVATE_KEY_PATH")
+        if not self.github_app_state_secret:
+            missing.append("PROJECTSHEETS_GITHUB_APP_STATE_SECRET")
+        if missing:
+            raise GithubAppConfigError(
+                "GitHub App onboarding is enabled but not configured; "
+                "missing: " + ", ".join(missing))
+        return True
+    def _github_state_secret(self):
+        if not self.github_app_state_secret:
+            raise GithubAppConfigError(
+                "GitHub App onboarding is enabled but not configured; "
+                "missing: PROJECTSHEETS_GITHUB_APP_STATE_SECRET "
+                "(or the existing WordPress proof/session secret)")
+        return self.github_app_state_secret
+    def github_state_create(self, user, session_token, now=None):
+        self._github_require_enabled()
+        secret = self._github_state_secret()
+        now = int(time.time() if now is None else now)
+        payload = {"purpose": "github_install", "u": str(user),
+                   "s": hashlib.sha256(
+                       str(session_token).encode()).hexdigest(),
+                   "iat": now, "exp": now + GITHUB_APP_STATE_TTL,
+                   "n": secrets.token_urlsafe(16)}
+        body = _b64url_encode(json.dumps(
+            payload, separators=(",", ":"), sort_keys=True).encode())
+        sig = hmac.new(secret.encode(), body.encode(),
+                       hashlib.sha256).digest()
+        return body + "." + _b64url_encode(sig)
+    def github_state_verify(self, state, user, session_token, now=None):
+        self._github_require_enabled()
+        secret = self._github_state_secret()
+        now = int(time.time() if now is None else now)
+        try:
+            body, sig = str(state or "").split(".", 1)
+            expected = hmac.new(secret.encode(), body.encode(),
+                                hashlib.sha256).digest()
+            if not secrets.compare_digest(
+                    _b64url_encode(expected), sig):
+                raise PermissionError("invalid GitHub state")
+            payload = json.loads(_b64url_decode(body))
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("invalid GitHub state")
+        session_hash = hashlib.sha256(
+            str(session_token).encode()).hexdigest()
+        if not isinstance(payload, dict) \
+                or payload.get("purpose") != "github_install" \
+                or payload.get("u") != str(user) \
+                or not secrets.compare_digest(
+                    str(payload.get("s") or ""), session_hash) \
+                or not isinstance(payload.get("iat"), int) \
+                or not isinstance(payload.get("exp"), int) \
+                or payload["exp"] - payload["iat"] > GITHUB_APP_STATE_TTL \
+                or payload["iat"] > now + 60 \
+                or payload["exp"] <= now:
+            raise PermissionError("invalid or expired GitHub state")
+        return payload
+    def github_connect_url(self, user, session_token, now=None):
+        self.github_require_configured()
+        state = self.github_state_create(user, session_token, now=now)
+        return ("https://github.com/apps/" + self.github_app_slug
+                + "/installations/new?" + urlencode({"state": state}))
+    def _github_api(self, method, path, bearer, body=None):
+        if self.github_app_api is not None:
+            return self.github_app_api(method, path, bearer, body)
+        return _github_api_request(method, path, bearer, body)
+    def github_app_jwt(self, now=None):
+        self._github_require_enabled()
+        if not self.github_app_id:
+            raise GithubAppConfigError(
+                "GitHub App onboarding is enabled but not configured; "
+                "missing: PROJECTSHEETS_GITHUB_APP_ID")
+        now = int(time.time() if now is None else now)
+        header = _b64url_encode(json.dumps(
+            {"alg": "RS256", "typ": "JWT"},
+            separators=(",", ":")).encode())
+        payload = _b64url_encode(json.dumps(
+            {"iat": now - 60, "exp": now - 60 + GITHUB_APP_JWT_TTL,
+             "iss": str(self.github_app_id)},
+            separators=(",", ":")).encode())
+        signing_input = (header + "." + payload).encode()
+        signature = _github_rs256_sign(
+            signing_input, self.github_app_private_key,
+            self.github_app_private_key_path)
+        return signing_input.decode() + "." + _b64url_encode(signature)
+    def _github_row_dict(self, row):
+        result = dict(row)
+        try:
+            result["permissions"] = json.loads(
+                result.get("permissions") or "{}")
+        except ValueError:
+            result["permissions"] = {}
+        return result
+    def github_list_installations(self, user):
+        self._github_require_enabled()
+        with self.lock:
+            self._github_ensure_table()
+            rows = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE owner_user_id=? ORDER BY id",
+                (str(user),)).fetchall()
+        return [self._github_row_dict(r) for r in rows]
+    def github_setup(self, user, session_token, installation_id, state,
+                     now=None):
+        """Verify state first, then the installation via App JWT, and
+        only then store it for this user. A foreign installation_id
+        without a valid state is never stored; an installation already
+        connected by another user is not_found (no existence leak, no
+        stealing). Creates no grants, imports nothing."""
+        self.github_require_configured()
+        self.github_state_verify(state, user, session_token, now=now)
+        try:
+            installation_id = int(installation_id)
+        except (TypeError, ValueError):
+            raise ValueError("invalid installation_id")
+        if installation_id <= 0:
+            raise ValueError("invalid installation_id")
+        data = self._github_api(
+            "GET", f"/app/installations/{installation_id}",
+            self.github_app_jwt(now=now))
+        account = data.get("account") or {}
+        login = str(account.get("login") or "")
+        account_type = str(account.get("type") or "")
+        permissions = data.get("permissions") or {}
+        selection = str(data.get("repository_selection") or "selected")
+        if data.get("id") != installation_id \
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", login) \
+                or account_type not in ("User", "Organization") \
+                or not isinstance(account.get("id"), int) \
+                or not isinstance(permissions, dict) \
+                or permissions.get("metadata") != "read" \
+                or permissions.get("contents") != "read" \
+                or any(v != "read" for v in permissions.values()) \
+                or selection not in ("all", "selected"):
+            raise GithubAppError(
+                "GitHub installation verification failed: account or "
+                "permissions do not match the read-only Slice 1 setup "
+                "(Metadata read + Contents read)")
+        status = "suspended" if data.get("suspended_at") else "active"
+        now_ts = time.time() if now is None else now
+        with self.lock:
+            self._github_ensure_table()
+            existing = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE installation_id=?", (installation_id,)).fetchone()
+            if existing and existing["owner_user_id"] != str(user):
+                raise KeyError("not_found")
+            if existing:
+                self.db.execute(
+                    "UPDATE github_installations SET account_login=?,"
+                    "account_type=?,account_id=?,permissions=?,"
+                    "repository_selection=?,status=?,updated_at=?,"
+                    "last_verified_at=? WHERE installation_id=?",
+                    (login, account_type, account["id"],
+                     json.dumps(permissions, sort_keys=True), selection,
+                     status, now_ts, now_ts, installation_id))
+            else:
+                self.db.execute(
+                    "INSERT INTO github_installations(installation_id,"
+                    "account_login,account_type,account_id,owner_user_id,"
+                    "permissions,repository_selection,status,created_at,"
+                    "updated_at,last_verified_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (installation_id, login, account_type, account["id"],
+                     str(user),
+                     json.dumps(permissions, sort_keys=True), selection,
+                     status, now_ts, now_ts, now_ts))
+            self._audit(str(user), "github_installation_connected",
+                        detail=f"installation={installation_id} "
+                               f"account={login} type={account_type} "
+                               f"selection={selection} status={status}")
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE installation_id=?", (installation_id,)).fetchone()
+        return self._github_row_dict(row)
+    def github_disconnect(self, user, installation_id):
+        """Local disconnect only: nothing is deleted on GitHub, no
+        projects/data are removed. Foreign installation = not_found."""
+        self._github_require_enabled()
+        try:
+            installation_id = int(installation_id)
+        except (TypeError, ValueError):
+            raise KeyError("not_found")
+        with self.lock:
+            self._github_ensure_table()
+            row = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE installation_id=? AND owner_user_id=?",
+                (installation_id, str(user))).fetchone()
+            if not row:
+                raise KeyError("not_found")
+            self.db.execute(
+                "UPDATE github_installations SET status='disconnected',"
+                "updated_at=? WHERE installation_id=?",
+                (time.time(), installation_id))
+            self._audit(str(user), "github_installation_disconnected",
+                        detail=f"installation={installation_id} "
+                               f"account={row['account_login']}")
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE installation_id=?", (installation_id,)).fetchone()
+        with self._github_token_lock:
+            self._github_token_cache.pop(installation_id, None)
+        return self._github_row_dict(row)
+    def github_installation_token(self, user, installation_id, now=None):
+        """Short-lived installation token, RAM cache only until shortly
+        before expiry. Owner-bound and active-only; the token is never
+        stored in DB, audit, logs, URLs or error messages."""
+        self._github_require_enabled()
+        try:
+            installation_id = int(installation_id)
+        except (TypeError, ValueError):
+            raise KeyError("not_found")
+        with self.lock:
+            self._github_ensure_table()
+            row = self.db.execute(
+                "SELECT status FROM github_installations "
+                "WHERE installation_id=? AND owner_user_id=?",
+                (installation_id, str(user))).fetchone()
+        if not row or row[0] != "active":
+            raise KeyError("not_found")
+        now_ts = time.time() if now is None else now
+        with self._github_token_lock:
+            cached = self._github_token_cache.get(installation_id)
+            if cached and cached[1] > now_ts + GITHUB_TOKEN_REFRESH_SKEW:
+                return cached[0]
+        data = self._github_api(
+            "POST",
+            f"/app/installations/{installation_id}/access_tokens",
+            self.github_app_jwt(now=int(now_ts)), body={})
+        token = data.get("token")
+        if not token or not isinstance(token, str):
+            raise GithubAppError(
+                "GitHub installation token request failed")
+        expires_at = now_ts + 3600
+        raw_expiry = str(data.get("expires_at") or "")
+        if raw_expiry:
+            try:
+                expires_at = datetime.strptime(
+                    raw_expiry, "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                expires_at = now_ts + 3600
+        with self._github_token_lock:
+            self._github_token_cache[installation_id] = (token, expires_at)
+        return token
+    def github_webhook_verify(self, raw_body, signature_header):
+        """Dark webhook (Slice 1): HMAC-SHA256 signature check only.
+        A valid delivery is discarded unprocessed until Slice 3."""
+        self._github_require_enabled()
+        if not self.github_app_webhook_secret:
+            raise GithubAppConfigError(
+                "GitHub App webhook is enabled but not configured; "
+                "missing: PROJECTSHEETS_GITHUB_APP_WEBHOOK_SECRET")
+        signature = str(signature_header or "")
+        if not signature.startswith("sha256="):
+            raise PermissionError("invalid webhook signature")
+        expected = hmac.new(
+            self.github_app_webhook_secret.encode(), raw_body,
+            hashlib.sha256).hexdigest()
+        if not secrets.compare_digest(expected, signature[7:]):
+            raise PermissionError("invalid webhook signature")
+        return True
     def audit_list(self, agent, pid, limit=100):
         self._require(agent,pid)
         return [dict(r) for r in self.db.execute(
@@ -3850,10 +4315,8 @@ def tool_dispatch(board, agent, name, x):
     if getattr(board, "agent_pass_enabled", False):
         table.update({
          "board_agent_pass_list": lambda: board.agent_pass_list(agent),
-         "board_agent_pass_get": lambda: board.agent_pass_get(
-             agent, x["agent_id"]),
-         "board_agent_pass_verify": lambda: board.agent_pass_verify(
-             agent, x["agent_id"]),
+         "board_agent_pass_get": lambda: board.agent_pass_get(agent, x["agent_id"]),
+         "board_agent_pass_verify": lambda: board.agent_pass_verify(agent, x["agent_id"]),
         })
     fn = table.get(name)
     if fn is None:
@@ -3912,14 +4375,18 @@ TOOL_SPECS = {
  "board_report_approval_result": ("Report an approved action as completed/failed with evidence; head_sha must match the approved head. Approved is not done without this report.", {"approval_id":_I,"evidence":_S,"result":_S,"head_sha":_S}, ["approval_id","evidence"]),
 }
 
-# Agent-Pass A1 specs: kept out of TOOL_SPECS so flag OFF keeps
-# the exact 45-tool catalog; merged in only when the board has
-# the flag on (mcp_tools_list(board)). Read-only, no write tool.
+# Agent-Pass A1 specs kept out of TOOL_SPECS: flag OFF keeps exact
+# 45-tool catalog; merged only flag ON. Read-only, no write tool.
 AGENT_PASS_TOOL_SPECS = {
  "board_agent_pass_list": ("List agent passes visible to me (own or same-owner team; foreign owners see nothing). Read-only registry, no secrets.", {}, []),
  "board_agent_pass_get": ("Get one agent pass by agent_id incl. status, serial and scope ceiling. Unknown and foreign answer identically.", {"agent_id":_S}, ["agent_id"]),
- "board_agent_pass_verify": ("Verify an agent pass online against the registry (fresh DB read, no cache): active only for a visible active pass; unknown/revoked/rotated fail closed as critical.", {"agent_id":_S}, ["agent_id"]),
+ "board_agent_pass_verify": ("Verify an agent pass online against the registry (fresh DB read, no cache, rate-limited): active only for a visible active pass; unknown/revoked/rotated/rate-limited fail closed as critical.", {"agent_id":_S}, ["agent_id"]),
 }
+def _tool_known(name, board):
+    """Single flag gate for MCP + legacy paths (getattr, B7)."""
+    return name in TOOL_SPECS or (
+        name in AGENT_PASS_TOOL_SPECS
+        and getattr(board, "agent_pass_enabled", False))
 
 # Honest tool annotations: clients such as ChatGPT treat tools without
 # readOnlyHint as write actions and may hide them entirely on read-only
@@ -3960,8 +4427,7 @@ def tool_annotations(name):
 
 def mcp_tools_list(board=None):
     specs = dict(TOOL_SPECS)
-    if board is not None and getattr(board, "agent_pass_enabled",
-                                     False):
+    if board is not None and getattr(board, "agent_pass_enabled", False):
         specs.update(AGENT_PASS_TOOL_SPECS)
     return [{"name":name,"title":name.replace("_"," ").title(),
              "description":desc,
@@ -4278,9 +4744,7 @@ def mcp_handle(board, agent, payload, scope=None, token=None,
                 return 200, gw.call_tool(payload, token)
             except IntelligenceGatewayError as exc:
                 return _gateway_error_result(rid, exc)
-        if name not in TOOL_SPECS and not (
-                name in AGENT_PASS_TOOL_SPECS
-                and getattr(board, "agent_pass_enabled", False)):
+        if not _tool_known(name, board):
             return 200, _rpc_error(rid,-32602,f"unknown tool {name}")
         if name not in READ_ONLY_TOOLS and not scope_allows_write(scope):
             msg = ("insufficient_scope: read-only token; write tools "
@@ -4703,10 +5167,13 @@ def _page_head(title, theme=None):
 CONSENT_HEAD = _page_head("ProjectSheets Consent")
 
 def _shell(title, body, user=None, csrf="", theme=None,
-           return_to="/"):
+           return_to="/", github_enabled=False):
     """Branded page frame: header, signed-in user, sign-out."""
     if user:
-        userbox = (f'<span class="userchip">Signed in as '
+        github_link = ('<a class="btn ghost" href="/github">'
+                       'GitHub</a>' if github_enabled else "")
+        userbox = (github_link
+                   + f'<span class="userchip">Signed in as '
                    f'{html.escape(user)}</span>'
                    '<form class="inline" method="post" action="/logout">'
                    f'<input type="hidden" name="csrf_token" '
@@ -5706,6 +6173,66 @@ def _approval_cards(board, project_ids, csrf, names, limit=100):
         out.append('</article>')
     return "".join(out)
 
+def github_ui(board, user, csrf, theme=None, message=""):
+    """GitHub installations overview (Slice 1). Only rendered when the
+    flag is on and the user is signed in; shows own installations,
+    connect link and local disconnect. No tokens/secrets ever."""
+    installations = board.github_list_installations(user)
+    out = []
+    if message:
+        out.append(f'<p class="notice" role="status">'
+                   f'{html.escape(message)}</p>')
+    out.append(
+        '<section class="card"><h2>GitHub</h2>'
+        '<p class="muted">Connect a GitHub account or organisation '
+        'once via the AILinux ProjectSheets GitHub App. ProjectSheets '
+        'only gets read access (Metadata + Contents) to the '
+        'repositories you select on GitHub. Connecting creates no AI '
+        'grants and imports nothing by itself.</p>'
+        '<p><a class="btn" href="/github/connect">'
+        'Connect GitHub account or organisation</a></p></section>')
+    if not installations:
+        out.append('<div class="empty">No GitHub installation '
+                   'connected yet.</div>')
+    for inst in installations:
+        perms = inst.get("permissions") or {}
+        perm_text = ", ".join(
+            f"{html.escape(str(k))}: {html.escape(str(v))}"
+            for k, v in sorted(perms.items())) or "-"
+        if inst["account_type"] == "Organization":
+            settings = ("https://github.com/organizations/"
+                        + quote(inst["account_login"], safe="")
+                        + "/settings/installations")
+        else:
+            settings = "https://github.com/settings/installations"
+        disconnect = ""
+        if inst["status"] != "disconnected":
+            disconnect = (
+                '<form method="post" action="/github/disconnect">'
+                + _hidden(csrf_token=csrf,
+                          installation_id=inst["installation_id"])
+                + '<button type="submit" class="danger">'
+                  'Disconnect locally</button></form>'
+                  '<p class="muted small">Disconnecting only unlinks '
+                  'ProjectSheets; it deletes nothing on GitHub and no '
+                  'projects or data here.</p>')
+        out.append(
+            f'<article class="entry"><div class="meta">'
+            f'{_badge(inst["account_type"])}'
+            f'{_badge(inst["status"], "done" if inst["status"] == "active" else "blocked")}'
+            f'{_badge("repositories: " + str(inst["repository_selection"]))}'
+            f'</div><h3>{html.escape(inst["account_login"])}</h3>'
+            f'<p class="muted small">Installation '
+            f'#{int(inst["installation_id"])} · permissions: '
+            f'{perm_text} · connected {_fmt_ts(inst["created_at"])}'
+            f'</p><p><a class="btn ghost" href="'
+            f'{html.escape(settings, quote=True)}">'
+            'Change repository selection on GitHub</a></p>'
+            f'{disconnect}</article>')
+    return _shell("GitHub · ProjectSheets", "".join(out), user=user,
+                  csrf=csrf, theme=theme, return_to="/github",
+                  github_enabled=True).encode()
+
 def web_ui(board, user=None, csrf="", message="", wp_id=None,
            tab="overview", project_id=None, q="", theme=None):
     # Slice 13 rule stays: anonymous sees no projects at all; a
@@ -5973,7 +6500,8 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
         params["q"] = q
     return _shell("ProjectSheets", "".join(out),
                   user=user, csrf=csrf, theme=theme,
-                  return_to="/?" + urlencode(params)).encode()
+                  return_to="/?" + urlencode(params),
+                  github_enabled=board.github_app_enabled).encode()
 
 def _append_query(url, params):
     sep="&" if "?" in url else "?"
@@ -6235,6 +6763,54 @@ class H(BaseHTTPRequestHandler):
                         "ProjectSheets", "Source code",
                         str(e).strip("'"), label="Back",
                         theme=self._theme()))
+        elif path in ("/github","/github/connect","/github/setup"):
+            # Slice 1 dark: flag off = route does not exist (404),
+            # exactly like an unknown path.
+            if not BOARD.github_app_enabled:
+                self._j(404,{"error":"not found"})
+            else:
+                info=BOARD.web_session_info(self._session_token())
+                if not info:
+                    self._web_redirect("/login")
+                else:
+                    q={k:v[0] for k,v in parse_qs(parsed.query).items()}
+                    try:
+                        if path=="/github":
+                            BOARD.github_require_configured()
+                            data=github_ui(
+                                BOARD,info["user"],
+                                BOARD.web_csrf_token(
+                                    self._session_token()),
+                                theme=self._theme(),
+                                message=q.get("msg","")[:200])
+                            self._html(200,data)
+                        elif path=="/github/connect":
+                            self._web_redirect(BOARD.github_connect_url(
+                                info["user"],self._session_token()))
+                        else:
+                            BOARD.github_setup(
+                                info["user"],self._session_token(),
+                                q.get("installation_id",""),
+                                q.get("state",""))
+                            self._web_redirect(
+                                "/github?msg=GitHub+connected")
+                    except GithubAppConfigError as e:
+                        self._html(503,_error_page(
+                            "ProjectSheets","GitHub not configured",
+                            str(e),back="/github",label="Back to GitHub",
+                            theme=self._theme(),return_to="/github"))
+                    except KeyError:
+                        self._j(404,{"error":"not_found"})
+                    except PermissionError as e:
+                        self._html(403,_error_page(
+                            "ProjectSheets","GitHub connection rejected",
+                            str(e),back="/github",label="Back to GitHub",
+                            theme=self._theme(),return_to="/github"))
+                    except ValueError as e:
+                        self._html(400,_error_page(
+                            "ProjectSheets","GitHub connection failed",
+                            str(e),back="/github",label="Back to GitHub",
+                            theme=self._theme(),return_to="/github"))
         else: self._j(404,{"error":"not found"})
     def do_POST(self):
         if urlparse(self.path).path=="/oauth/introspect":
@@ -6244,6 +6820,20 @@ class H(BaseHTTPRequestHandler):
             return self._j(413,{"error":"request body too large"})
         raw=self.rfile.read(length) or b"{}"
         path=urlparse(self.path).path
+        if path=="/github/webhook":
+            # Dark webhook: flag off 404; signature checked over the
+            # raw body, valid delivery discarded unprocessed (202)
+            # until Slice 3. No payload is stored or acted on.
+            if not BOARD.github_app_enabled:
+                return self._j(404,{"error":"not found"})
+            try:
+                BOARD.github_webhook_verify(
+                    raw,self.headers.get("X-Hub-Signature-256",""))
+            except GithubAppConfigError as e:
+                return self._j(503,{"error":str(e)})
+            except PermissionError:
+                return self._j(401,{"error":"invalid signature"})
+            return self._j(202,{"status":"ignored_dark"})
         try:
             body=json.loads(raw)
         except json.JSONDecodeError:
@@ -6419,6 +7009,17 @@ class H(BaseHTTPRequestHandler):
                 return self._web_redirect(
                     "/?msg=Signed+in",
                     cookie=self._session_cookie(result["session_token"]))
+            if path=="/github/disconnect":
+                if not BOARD.github_app_enabled:
+                    return self._j(404,{"error":"not found"})
+                user=self._require_web_user(body)
+                try:
+                    BOARD.github_disconnect(
+                        user,body.get("installation_id",""))
+                except KeyError:
+                    return self._j(404,{"error":"not_found"})
+                return self._web_redirect(
+                    "/github?msg=GitHub+disconnected")
             if path=="/logout":
                 self._require_web_user(body)
                 BOARD.web_logout(self._session_token())
@@ -6593,10 +7194,7 @@ class H(BaseHTTPRequestHandler):
             return self._j(status,resp)
         # Legacy {tool,arguments} path: documented and tested, same
         # grants/budgets/gate rules via tool_dispatch.
-        if not isinstance(body,dict) or (
-                body.get("tool") not in TOOL_SPECS and not (
-                    body.get("tool") in AGENT_PASS_TOOL_SPECS
-                    and BOARD.agent_pass_enabled)):
+        if not isinstance(body,dict) or not _tool_known(body.get("tool"), BOARD):
             return self._j(404,{"error":"unknown tool"})
         if (body["tool"] not in READ_ONLY_TOOLS
                 and not scope_allows_write(BOARD.token_scope(token))):
@@ -6620,7 +7218,7 @@ class H(BaseHTTPRequestHandler):
         the human on raw {"error": ...} JSON (live bug 2026-12-18).
         """
         browser = path.startswith(("/oauth/consent/","/login/","/web/",
-                                   "/logout","/theme"))
+                                   "/logout","/theme","/github"))
         if not browser:
             return self._j(code,{"error":message})
         rid = ""

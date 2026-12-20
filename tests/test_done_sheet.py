@@ -31,10 +31,33 @@ class DoneSheet(unittest.TestCase):
         e = self.b.set_status("nova", eid, "offen")
         self.assertEqual(e["sheet"], "design")
 
-    def test_verworfen_stays_in_sheet(self):
+    def test_verworfen_moves_to_done(self):
         eid = self._entry(sheet="design")
         e = self.b.set_status("nova", eid, "verworfen", reason="no")
+        self.assertEqual(e["sheet"], "done")
+        self.assertEqual(e["status"], "verworfen")
+
+    def test_reopen_restores_original_sheet(self):
+        eid = self._entry(sheet="design")
+        self.b.set_status("nova", eid, "erledigt")
+        e = self.b.set_status("nova", eid, "offen")
         self.assertEqual(e["sheet"], "design")
+        self.assertEqual(e["status"], "offen")
+
+    def test_reopen_after_verworfen_restores_sheet(self):
+        eid = self._entry(sheet="status")
+        self.b.set_status("nova", eid, "verworfen", reason="no")
+        e = self.b.set_status("nova", eid, "offen")
+        self.assertEqual(e["sheet"], "status")
+
+    def test_reopen_legacy_done_without_prev_goes_todo(self):
+        eid = self._entry(sheet="design")
+        self.b.db.execute(
+            "UPDATE entries SET status='erledigt',sheet='done',"
+            "prev_sheet='' WHERE id=?", (eid,))
+        self.b.db.commit()
+        e = self.b.set_status("nova", eid, "offen")
+        self.assertEqual(e["sheet"], "todo")
 
     def test_list_entries_done_sheet(self):
         eid = self._entry()
@@ -58,6 +81,8 @@ class DoneSheet(unittest.TestCase):
             b.db.execute("UPDATE entries SET status='verworfen' WHERE id=?",
                          (drop_id,))
             b.db.execute("DELETE FROM sheets WHERE name='done'")
+            b.db.execute("DELETE FROM meta WHERE k='done_sheet_migration_v1'")
+            b.db.execute("UPDATE entries SET prev_sheet=''")
             b.db.commit(); b.db.close()
             b2 = Board(path)
             sheets = {r[0] for r in b2.db.execute(
@@ -68,7 +93,17 @@ class DoneSheet(unittest.TestCase):
             self.assertEqual(got[done_id], "done")
             self.assertEqual(got[drop_id], "done")
             self.assertEqual(got[open_id], "todo")
-            b2.db.close()
+            # Manual move out of done must survive a restart
+            # (one-time migration marker, no revert).
+            b2.db.execute("UPDATE entries SET sheet='todo' WHERE id=?",
+                          (done_id,))
+            b2.db.commit(); b2.db.close()
+            b3 = Board(path)
+            got3 = {r[0]: r[1] for r in b3.db.execute(
+                "SELECT id,sheet FROM entries")}
+            self.assertEqual(got3[done_id], "todo")
+            self.assertEqual(got3[drop_id], "done")
+            b3.db.close()
 
     def test_done_tab_in_ui(self):
         self.assertIn(("done", "Done"), UI_TABS)

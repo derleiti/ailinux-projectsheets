@@ -30,6 +30,7 @@ import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode, quote
 from datetime import datetime, timezone
+import agent_pass  # Slice A1 registry dark, see docs/AGENT-PASS.md
 try:
     from zoneinfo import ZoneInfo
     BERLIN_TZ = ZoneInfo("Europe/Berlin")
@@ -463,7 +464,8 @@ class Board:
                  github_app_slug=None, github_app_private_key=None,
                  github_app_private_key_path=None,
                  github_app_webhook_secret=None,
-                 github_app_state_secret=None):
+                 github_app_state_secret=None,
+                 agent_pass_enabled=None):
         # Live gate: signed WordPress assertion (secret configured) or an
         # injected verifier callable for tests. Default neither = denied.
         self.wordpress_proof_verifier=wordpress_proof_verifier
@@ -474,6 +476,13 @@ class Board:
         if _portal.scheme!="https" and _portal.hostname not in ("localhost","127.0.0.1","::1"):
             raise ValueError("login portal URL must be https")
         self.github_fetcher=None  # injectable for tests; None = live API
+        # Agent-Pass A1 dark: registry + read-only verify only.
+        # Default OFF = exactly the pre-A1 board; flag ON adds
+        # three read tools, changes no authorization. Rollback: off.
+        self.agent_pass_enabled = (
+            _env_flag("PROJECTSHEETS_AGENT_PASS_ENABLED")
+            if agent_pass_enabled is None
+            else bool(agent_pass_enabled))
         # GitHub App onboarding Slice 1: dark unless the flag is on.
         # Secrets come from env / constructor (tests) only, never DB.
         self.github_app_enabled = (
@@ -683,7 +692,9 @@ class Board:
                               ("entries","assigned_source",
                                "TEXT DEFAULT ''"),
                               ("approvals","gate_entry_ids",
-                               "TEXT DEFAULT '[]'")):
+                               "TEXT DEFAULT '[]'"),
+                              ("entries","prev_sheet",
+                               "TEXT DEFAULT ''")):
             cols={r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -694,18 +705,37 @@ class Board:
                         ("revoked_reason","TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE oauth_tokens ADD COLUMN {col} {ddl}")
-        # Entry 339: done sheet for existing projects; closed entries
-        # (erledigt/verworfen) move into it. Idempotent, runs on start.
+        agent_pass.ensure_tables(self.db)  # A1 additive, idempotent
+        # Entry 339: done sheet for existing projects. The closed-entry
+        # move is a one-time migration (meta marker): afterwards manual
+        # moves out of done are respected across restarts.
         for row in self.db.execute("SELECT id FROM projects").fetchall():
             self.db.execute("INSERT OR IGNORE INTO sheets VALUES(?,?)",
                             (row[0], "done"))
-        self.db.execute(
-            "UPDATE entries SET sheet='done' "
-            "WHERE status IN ('erledigt','verworfen') AND sheet!='done'")
+        if not self.db.execute(
+                "SELECT 1 FROM meta WHERE k='done_sheet_migration_v1'"
+        ).fetchone():
+            self.db.execute(
+                "UPDATE entries SET prev_sheet=sheet, sheet='done' "
+                "WHERE status IN ('erledigt','verworfen') "
+                "AND sheet!='done'")
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta VALUES"
+                "('done_sheet_migration_v1',1)")
         self.db.commit()
         if self.github_app_enabled:
             with self.lock:
                 self._github_ensure_table(); self.db.commit()
+    # Agent-Pass A1 read surface (tools only flag ON). No write path.
+    def agent_pass_list(self, agent):
+        with self.lock:
+            return agent_pass.list_passes(self.db, agent)
+    def agent_pass_get(self, agent, agent_id):
+        with self.lock:
+            return agent_pass.get_pass(self.db, agent, agent_id)
+    def agent_pass_verify(self, agent, agent_id):
+        with self.lock:
+            return agent_pass.verify_pass(self.db, agent, agent_id)
     @property
     def version(self):
         return self.db.execute("SELECT v FROM meta WHERE k='version'").fetchone()[0]
@@ -963,6 +993,11 @@ class Board:
             if e["version"]!=version: raise ValueError("version conflict: reload entry")
             for k,v in fields.items():
                 self.db.execute(f"UPDATE entries SET {k}=? WHERE id=?",(v,eid))
+            if "sheet" in fields and fields["sheet"]!=e["sheet"]:
+                if fields["sheet"]=="done":
+                    self.db.execute("UPDATE entries SET prev_sheet=? WHERE id=?",(e["sheet"],eid))
+                elif e["sheet"]=="done":
+                    self.db.execute("UPDATE entries SET prev_sheet='' WHERE id=?",(eid,))
             self.db.execute("UPDATE entries SET version=version+1,updated_at=? WHERE id=?",(time.time(),eid))
             self._budget_record(agent,e["project_id"],"write")
             if "gate" in fields and fields["gate"]!=e["gate"]:
@@ -993,9 +1028,17 @@ class Board:
         self._budget_check(agent,e["project_id"],"write")
         with self.lock:
             if status=="offen":
-                self.db.execute("UPDATE entries SET status=?,assigned_agent='',assigned_at=NULL,assigned_source='',version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
-            elif status=="erledigt":
-                self.db.execute("UPDATE entries SET status=?,sheet='done',version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
+                # Reopen: restore the sheet the entry came from
+                # (prev_sheet); legacy done entries without one go
+                # back to todo instead of staying in done.
+                sheet=e["sheet"]
+                if sheet=="done":
+                    prev=(e["prev_sheet"] or "") if "prev_sheet" in e.keys() else ""
+                    sheet=prev if prev in STANDARD_SHEETS and prev!="done" else "todo"
+                self.db.execute("UPDATE entries SET status=?,sheet=?,prev_sheet='',assigned_agent='',assigned_at=NULL,assigned_source='',version=version+1,updated_at=? WHERE id=?",(status,sheet,time.time(),eid))
+            elif status in ("erledigt","verworfen"):
+                prev=e["sheet"] if e["sheet"]!="done" else ((e["prev_sheet"] or "") if "prev_sheet" in e.keys() else "")
+                self.db.execute("UPDATE entries SET status=?,sheet='done',prev_sheet=?,version=version+1,updated_at=? WHERE id=?",(status,prev,time.time(),eid))
             else:
                 self.db.execute("UPDATE entries SET status=?,version=version+1,updated_at=? WHERE id=?",(status,time.time(),eid))
             if status in ("erledigt","verworfen"):
@@ -4302,6 +4345,12 @@ def tool_dispatch(board, agent, name, x):
          agent,x["approval_id"],x["evidence"],x.get("result","completed"),
          x.get("head_sha","")),
     }
+    if getattr(board, "agent_pass_enabled", False):
+        table.update({
+         "board_agent_pass_list": lambda: board.agent_pass_list(agent),
+         "board_agent_pass_get": lambda: board.agent_pass_get(agent, x["agent_id"]),
+         "board_agent_pass_verify": lambda: board.agent_pass_verify(agent, x["agent_id"]),
+        })
     fn = table.get(name)
     if fn is None:
         raise KeyError(f"unknown tool {name}")
@@ -4359,6 +4408,19 @@ TOOL_SPECS = {
  "board_report_approval_result": ("Report an approved action as completed/failed with evidence; head_sha must match the approved head. Approved is not done without this report.", {"approval_id":_I,"evidence":_S,"result":_S,"head_sha":_S}, ["approval_id","evidence"]),
 }
 
+# Agent-Pass A1 specs kept out of TOOL_SPECS: flag OFF keeps exact
+# 45-tool catalog; merged only flag ON. Read-only, no write tool.
+AGENT_PASS_TOOL_SPECS = {
+ "board_agent_pass_list": ("List agent passes visible to me (own or same-owner team; foreign owners see nothing). Read-only registry, no secrets.", {}, []),
+ "board_agent_pass_get": ("Get one agent pass by agent_id incl. status, serial and scope ceiling. Unknown and foreign answer identically.", {"agent_id":_S}, ["agent_id"]),
+ "board_agent_pass_verify": ("Verify an agent pass online against the registry (fresh DB read, no cache, rate-limited): active only for a visible active pass; unknown/revoked/rotated/rate-limited fail closed as critical.", {"agent_id":_S}, ["agent_id"]),
+}
+def _tool_known(name, board):
+    """Single flag gate for MCP + legacy paths (getattr, B7)."""
+    return name in TOOL_SPECS or (
+        name in AGENT_PASS_TOOL_SPECS
+        and getattr(board, "agent_pass_enabled", False))
+
 # Honest tool annotations: clients such as ChatGPT treat tools without
 # readOnlyHint as write actions and may hide them entirely on read-only
 # connector plans. Read tools must say so; write tools say so too.
@@ -4371,7 +4433,9 @@ READ_ONLY_TOOLS = frozenset({
  "board_budget_status","board_auto_reprompt_status",
  "board_scheduler_status","source_status","source_tree",
  "source_file","board_list_approvals",
- "board_get_approval"})
+ "board_get_approval",
+ "board_agent_pass_list","board_agent_pass_get",
+ "board_agent_pass_verify"})
 # Writes that can discard/close/block state get destructiveHint.
 DESTRUCTIVE_TOOLS = frozenset({
  "board_set_status","board_close_negotiation",
@@ -4394,13 +4458,16 @@ def tool_annotations(name):
             "idempotentHint": read_only or name in IDEMPOTENT_TOOLS,
             "openWorldHint": False}
 
-def mcp_tools_list():
+def mcp_tools_list(board=None):
+    specs = dict(TOOL_SPECS)
+    if board is not None and getattr(board, "agent_pass_enabled", False):
+        specs.update(AGENT_PASS_TOOL_SPECS)
     return [{"name":name,"title":name.replace("_"," ").title(),
              "description":desc,
              "inputSchema":{"type":"object","properties":props,
                             "required":req,"additionalProperties":False},
              "annotations":tool_annotations(name)}
-            for name,(desc,props,req) in TOOL_SPECS.items()]
+            for name,(desc,props,req) in specs.items()]
 
 def _rpc_result(rid, result):
     return {"jsonrpc":"2.0","id":rid,"result":result}
@@ -4669,7 +4736,7 @@ def mcp_handle(board, agent, payload, scope=None, token=None,
     if method == "ping":
         return 200, _rpc_result(rid, {})
     if method == "tools/list":
-        tools = mcp_tools_list()
+        tools = mcp_tools_list(board)
         if gw is not None:
             try:
                 tools = tools + gw.list_tools(token, scope)
@@ -4710,7 +4777,7 @@ def mcp_handle(board, agent, payload, scope=None, token=None,
                 return 200, gw.call_tool(payload, token)
             except IntelligenceGatewayError as exc:
                 return _gateway_error_result(rid, exc)
-        if name not in TOOL_SPECS:
+        if not _tool_known(name, board):
             return 200, _rpc_error(rid,-32602,f"unknown tool {name}")
         if name not in READ_ONLY_TOOLS and not scope_allows_write(scope):
             msg = ("insufficient_scope: read-only token; write tools "
@@ -7161,7 +7228,7 @@ class H(BaseHTTPRequestHandler):
             return self._j(status,resp)
         # Legacy {tool,arguments} path: documented and tested, same
         # grants/budgets/gate rules via tool_dispatch.
-        if not isinstance(body,dict) or body.get("tool") not in TOOL_SPECS:
+        if not isinstance(body,dict) or not _tool_known(body.get("tool"), BOARD):
             return self._j(404,{"error":"unknown tool"})
         if (body["tool"] not in READ_ONLY_TOOLS
                 and not scope_allows_write(BOARD.token_scope(token))):

@@ -4105,6 +4105,13 @@ class Board:
             repo["imported_project_id"] = imported.get(repo["id"])
         return {"installation": self._github_row_dict(row),
                 "repositories": repos, "total": len(repos)}
+    def _project_has_foreign_grants(self, pid, user):
+        # Any grant beyond the owner's own owner-grant means an
+        # agent (or another human) can already read this project.
+        return bool(self.db.execute(
+            "SELECT 1 FROM grants WHERE project_id=? "
+            "AND NOT (agent=? AND role='owner') LIMIT 1",
+            (pid, user)).fetchone())
     def github_import_installation_repositories(
             self, user, installation_id, repo_ids, wp_id=None):
         """Import only the explicitly selected repositories.
@@ -4116,7 +4123,12 @@ class Board:
         fetched and the selection validated before any write, so a
         rate limit or a deselected repo imports nothing half-way.
         Creates no agent grants; private metadata lands only in the
-        owner's project and its status entry."""
+        owner's project and its status entry. Adoption never targets
+        a project that already has foreign agent grants (Mistral
+        F2): existing grants must not silently gain access to
+        private repo metadata or the private mirror, so a fresh
+        grant-free project is created instead. Re-import of an
+        already installation-linked repo stays an update."""
         self._github_require_enabled()
         if isinstance(repo_ids, (str, int)):
             repo_ids = [repo_ids]
@@ -4178,11 +4190,22 @@ class Board:
                 goal = (desc + "\n" + url).strip()[:2000]
                 proj = by_repo_id.get(repo["id"]) or by_url.get(url)
                 manual = bool(proj and proj.get("github_manual"))
+                already_linked = bool(proj
+                    and proj.get("github_repo_id") == repo["id"]
+                    and proj.get("github_installation_id")
+                    == installation["installation_id"])
+                if proj is not None and not already_linked and \
+                        self._project_has_foreign_grants(
+                            proj["id"], user):
+                    # F2: do not adopt a grant-shared project.
+                    proj = None; manual = False
                 if proj is None:
                     for cand in own:
                         if not cand.get("github_repo_id") and (
                                 cand["slug"] == slug
-                                or cand["name"] == name):
+                                or cand["name"] == name) and not \
+                                self._project_has_foreign_grants(
+                                    cand["id"], user):
                             proj = cand; manual = True; break
                 if proj is None:
                     base, cand_slug, n = slug, slug, 2
@@ -4207,6 +4230,10 @@ class Board:
                         adopted += 1
                     # Name and goal are the owner's: never touched.
                 project_ids.append(pid)
+                synced_at = proj.get("github_synced_at") \
+                    if proj is not None and \
+                    action == "github_installation_import_update" \
+                    else None
                 body = "\n".join([
                     f"Repository: {url}",
                     f"Owner: {repo['owner']}",
@@ -4259,7 +4286,7 @@ class Board:
                     "WHERE id=?",
                     (repo["id"], url, eid, 1 if manual else 0,
                      repo["owner"], repo["visibility"],
-                     installation["installation_id"], now_ts, pid))
+                     installation["installation_id"], synced_at, pid))
                 self._audit(
                     user, action, pid, eid,
                     f"{repo['full_name']} "
@@ -7734,6 +7761,11 @@ class H(BaseHTTPRequestHandler):
                 except GithubAppConfigError as e:
                     return self._html(503,_error_page(
                         "ProjectSheets","GitHub not configured",
+                        str(e),back="/github",label="Back to GitHub",
+                        theme=self._theme(),return_to="/github"))
+                except (GithubAppError,ValueError) as e:
+                    return self._html(400,_error_page(
+                        "ProjectSheets","GitHub import failed",
                         str(e),back="/github",label="Back to GitHub",
                         theme=self._theme(),return_to="/github"))
                 except KeyError:

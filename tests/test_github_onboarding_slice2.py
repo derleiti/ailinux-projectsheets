@@ -261,7 +261,8 @@ class Import(Slice2Base):
         ).fetchone()
         self.assertEqual((103, "TwinWeave-AI", "private", 4242, "ok"),
                          tuple(row)[:5])
-        self.assertIsNotNone(row[5])
+        # F10: import is not a sync; synced_at stays NULL
+        self.assertIsNone(row[5])
         entry = board.db.execute(
             "SELECT title,body FROM entries WHERE project_id="
             "(SELECT id FROM projects WHERE name='org-secret')"
@@ -293,6 +294,49 @@ class Import(Slice2Base):
             "SELECT name,goal FROM projects WHERE id=?",
             (pid,)).fetchone()))
         self.assertNotIn(TOKEN, self.db_text(board))
+
+    def test_adoption_skips_project_with_agent_grants(self):
+        # Mistral F2: existing agent grants must not silently gain
+        # access to private metadata/mirror via adoption.
+        board = self.make_board()
+        self.connect(board)
+        manual_pid = board.create_project(
+            "secret-one", "Handmade", "hand goal", "markus")
+        board.grant("agent-x", manual_pid)
+        result = board.github_import_installation_repositories(
+            "markus", 4242, [101])
+        self.assertEqual((1, 0), (result["created"],
+                                   result["adopted"]))
+        new_pid = result["project_ids"][0]
+        self.assertNotEqual(manual_pid, new_pid)
+        self.assertIsNone(board.db.execute(
+            "SELECT github_repo_id FROM projects WHERE id=?",
+            (manual_pid,)).fetchone()[0])
+        self.assertEqual([], board.db.execute(
+            "SELECT id FROM entries WHERE project_id=?",
+            (manual_pid,)).fetchall())
+        self.assertEqual([("markus", "owner")],
+                         [tuple(g) for g in board.db.execute(
+                             "SELECT agent,role FROM grants "
+                             "WHERE project_id=?", (new_pid,))])
+        # same via repo-id adoption of a public-imported project
+        board.github_fetcher = lambda user, page: (
+            [repo(102, "public-one", private=False)]
+            if page == 1 else [])
+        board.github_import("markus", "derleiti")
+        pub_pid = board.db.execute(
+            "SELECT id FROM projects WHERE github_repo_id=102"
+        ).fetchone()[0]
+        board.grant("agent-x", pub_pid)
+        self.repos[1] = repo(102, "public-one", private=True)
+        result = board.github_import_installation_repositories(
+            "markus", 4242, [102])
+        self.assertEqual((1, 0), (result["created"],
+                                   result["adopted"]))
+        self.assertNotEqual(pub_pid, result["project_ids"][0])
+        self.assertIsNone(board.db.execute(
+            "SELECT github_installation_id FROM projects "
+            "WHERE id=?", (pub_pid,)).fetchone()[0])
 
     def test_adoption_manual_and_public_without_overwrite(self):
         board = self.make_board()

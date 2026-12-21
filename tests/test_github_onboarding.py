@@ -80,7 +80,8 @@ class GithubBoardBase(unittest.TestCase):
     def connect(self, board, user="markus", session=SESSION,
                 installation_id=4242):
         state = board.github_state_create(user, session)
-        return board.github_setup(user, session, installation_id, state)
+        return board.github_setup(user, session, installation_id, state,
+                                  is_admin=True)
 
     def db_text(self, board):
         parts = []
@@ -143,7 +144,8 @@ class StateAndSetup(GithubBoardBase):
         board = self.make_board()
         for state in ("", "forged.state"):
             with self.assertRaises(PermissionError):
-                board.github_setup("markus", SESSION, 9999, state)
+                board.github_setup("markus", SESSION, 9999, state,
+                                   is_admin=True)
         self.assertEqual([], board.github_list_installations("markus"))
         self.assertEqual([], self.api_calls)  # state checked first
 
@@ -180,7 +182,8 @@ class StateAndSetup(GithubBoardBase):
             "repository_selection": "selected"}
         state = board.github_state_create("markus", SESSION)
         with self.assertRaises(ValueError):
-            board.github_setup("markus", SESSION, 4242, state)
+            board.github_setup("markus", SESSION, 4242, state,
+                               is_admin=True)
         self.assertEqual([], board.github_list_installations("markus"))
 
     def test_other_user_cannot_steal_or_disconnect(self):
@@ -285,13 +288,14 @@ class HttpRoutes(GithubBoardBase):
         self.old = app.BOARD
         self.board = self.make_board()
         app.BOARD = self.board
-        for token, user in ((SESSION, "markus"),
-                            (OTHER_SESSION, "someone")):
+        for token, user, is_admin in ((SESSION, "markus", 1),
+                                      (OTHER_SESSION, "someone", 0)):
             self.board.db.execute(
                 "INSERT INTO web_sessions(session_hash,user_login,"
-                "created_at,expires_at,revoked) VALUES(?,?,?,?,0)",
+                "created_at,expires_at,revoked,is_admin) "
+                "VALUES(?,?,?,?,0,?)",
                 (hashlib.sha256(token.encode()).hexdigest(), user,
-                 time.time(), time.time() + 3600))
+                 time.time(), time.time() + 3600, is_admin))
         self.board.db.commit()
         self.server = HTTPServer(("127.0.0.1", 0), app.H)
         self.port = self.server.server_address[1]
@@ -415,3 +419,99 @@ class HttpRoutes(GithubBoardBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerOnlyClaim(GithubBoardBase):
+    """Entry 311 HIGH: only board owner/admin may claim."""
+
+    def test_non_owner_claim_own_or_foreign_rejected_not_found(self):
+        board = self.make_board()
+        # non-owner with own valid state, unclaimed installation
+        state = board.github_state_create("someone", OTHER_SESSION)
+        with self.assertRaises(KeyError) as ctx:
+            board.github_setup("someone", OTHER_SESSION, 4242, state)
+        self.assertIn("not_found", str(ctx.exception))
+        self.assertEqual([], board.github_list_installations("someone"))
+        self.assertEqual([], self.api_calls)  # rejected before GitHub
+        # owner claims; non-owner retry on the claimed installation
+        # gets the identical not_found (no existence leak)
+        self.connect(board)
+        state = board.github_state_create("someone", OTHER_SESSION)
+        with self.assertRaises(KeyError) as ctx:
+            board.github_setup("someone", OTHER_SESSION, 4242, state)
+        self.assertIn("not_found", str(ctx.exception))
+        self.assertEqual("active",
+                         board.github_list_installations("markus")[0]
+                         ["status"])
+        text = self.db_text(board)
+        self.assertIn("github_claim_rejected", text)
+        self.assertIn("reason=not_owner", text)
+        for secret in (STATE_SECRET, WEBHOOK_SECRET,
+                       INSTALLATION_TOKEN):
+            self.assertNotIn(secret, text)
+
+    def test_non_owner_connect_url_rejected_owner_ok(self):
+        board = self.make_board()
+        with self.assertRaises(KeyError):
+            board.github_connect_url("someone", OTHER_SESSION)
+        url = board.github_connect_url("markus", SESSION,
+                                       is_admin=True)
+        self.assertIn("/installations/new?state=", url)
+
+    def test_project_ownership_alone_is_not_enough(self):
+        board = self.make_board()
+        board.create_project("eigen", "Eigen", "", "someone")
+        self.assertTrue(board.owner_projects("someone"))
+        state = board.github_state_create("someone", OTHER_SESSION)
+        with self.assertRaises(KeyError):
+            board.github_setup("someone", OTHER_SESSION, 4242, state)
+        self.assertEqual([], board.github_list_installations("someone"))
+
+    def test_session_is_admin_defaults_false(self):
+        board = self.make_board()
+        cols = {r[1] for r in board.db.execute(
+            "PRAGMA table_info(web_sessions)")}
+        self.assertIn("is_admin", cols)
+        board.db.execute(
+            "INSERT INTO web_sessions(session_hash,user_login,"
+            "created_at,expires_at,revoked,wp_user_id) "
+            "VALUES(?,?,?,?,0,?)",
+            (hashlib.sha256(b"legacy").hexdigest(), "markus",
+             time.time(), time.time() + 3600, 1))
+        board.db.commit()
+        info = board.web_session_info("legacy")
+        self.assertFalse(info["is_admin"])  # re-login required
+
+
+class HttpOwnerOnlyClaim(GithubBoardBase):
+    def test_non_owner_http_connect_and_setup_404(self):
+        board = self.make_board()
+        old = app.BOARD
+        app.BOARD = board
+        board.db.execute(
+            "INSERT INTO web_sessions(session_hash,user_login,"
+            "created_at,expires_at,revoked,is_admin) "
+            "VALUES(?,?,?,?,0,0)",
+            (hashlib.sha256(OTHER_SESSION.encode()).hexdigest(),
+             "someone", time.time(), time.time() + 3600))
+        board.db.commit()
+        server = HTTPServer(("127.0.0.1", 0), app.H)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            state = board.github_state_create("someone",
+                                              OTHER_SESSION)
+            for path in ("/github/connect",
+                         "/github/setup?installation_id=4242&state="
+                         + state):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=10)
+                conn.request("GET", path, headers={
+                    "Cookie": "ps_session=" + OTHER_SESSION})
+                resp = conn.getresponse(); resp.read(); conn.close()
+                self.assertEqual(404, resp.status, path)
+            self.assertEqual(
+                [], board.github_list_installations("someone"))
+        finally:
+            server.shutdown(); app.BOARD = old

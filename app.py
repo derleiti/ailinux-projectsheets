@@ -660,6 +660,7 @@ class Board:
         # and are backfilled on first login/consent with a sub_id.
         for table,col,ddl in (("projects","owner_wp_id","INT"),
                               ("web_sessions","wp_user_id","INT"),
+                              ("web_sessions","is_admin","INT DEFAULT 0"),
                               ("grants","owner_wp_id","INT"),
                               ("oauth_codes","human_login","TEXT DEFAULT ''"),
                               ("oauth_codes","human_wp_id","INT"),
@@ -3085,9 +3086,11 @@ class Board:
             wp_id = result.get("sub_id")
             self.db.execute(
                 "INSERT INTO web_sessions(session_hash,user_login,created_at,"
-                "expires_at,revoked,wp_user_id) VALUES(?,?,?,?,0,?)",
+                "expires_at,revoked,wp_user_id,is_admin) "
+                "VALUES(?,?,?,?,0,?,?)",
                 (hashlib.sha256(token.encode()).hexdigest(), user,
-                 now, now+WEB_SESSION_TTL, wp_id))
+                 now, now+WEB_SESSION_TTL, wp_id,
+                 1 if result.get("is_admin") is True else 0))
             if wp_id:
                 # Same WP account steers web UI and AI grants: bind
                 # legacy own projects/grants to this WP user id.
@@ -3108,11 +3111,12 @@ class Board:
         if not token:
             return None
         row = self.db.execute(
-            "SELECT user_login,wp_user_id FROM web_sessions "
+            "SELECT user_login,wp_user_id,is_admin FROM web_sessions "
             "WHERE session_hash=? AND revoked=0 AND expires_at>?",
             (hashlib.sha256(str(token).encode()).hexdigest(),
              time.time())).fetchone()
-        return {"user": row[0], "wp_user_id": row[1]} if row else None
+        return {"user": row[0], "wp_user_id": row[1],
+                "is_admin": bool(row[2])} if row else None
     def web_session_user(self, token):
         if not token:
             return None
@@ -3657,8 +3661,23 @@ class Board:
                 or payload["exp"] <= now:
             raise PermissionError("invalid or expired GitHub state")
         return payload
-    def github_connect_url(self, user, session_token, now=None):
+    def _github_require_owner(self, user, is_admin=False):
+        """Entry 311 HIGH (Markus decision): only the board owner/admin
+        may claim a GitHub installation. Owner proof is the WordPress
+        admin flag from the login proof, stored on the web session.
+        Project ownership alone is not enough (any user can create a
+        project). Rejection is not_found: no leak whether an
+        installation exists. Audit is secret-free."""
+        if is_admin is not True:
+            with self.lock:
+                self._audit(str(user), "github_claim_rejected",
+                            detail="reason=not_owner")
+                self.db.commit()
+            raise KeyError("not_found")
+    def github_connect_url(self, user, session_token, now=None,
+                           is_admin=False):
         self.github_require_configured()
+        self._github_require_owner(user, is_admin=is_admin)
         state = self.github_state_create(user, session_token, now=now)
         return ("https://github.com/apps/" + self.github_app_slug
                 + "/installations/new?" + urlencode({"state": state}))
@@ -3703,13 +3722,14 @@ class Board:
                 (str(user),)).fetchall()
         return [self._github_row_dict(r) for r in rows]
     def github_setup(self, user, session_token, installation_id, state,
-                     now=None):
+                     now=None, is_admin=False):
         """Verify state first, then the installation via App JWT, and
         only then store it for this user. A foreign installation_id
         without a valid state is never stored; an installation already
         connected by another user is not_found (no existence leak, no
         stealing). Creates no grants, imports nothing."""
         self.github_require_configured()
+        self._github_require_owner(user, is_admin=is_admin)
         self.github_state_verify(state, user, session_token, now=now)
         try:
             installation_id = int(installation_id)
@@ -6786,12 +6806,14 @@ class H(BaseHTTPRequestHandler):
                             self._html(200,data)
                         elif path=="/github/connect":
                             self._web_redirect(BOARD.github_connect_url(
-                                info["user"],self._session_token()))
+                                info["user"],self._session_token(),
+                                is_admin=info.get("is_admin") is True))
                         else:
                             BOARD.github_setup(
                                 info["user"],self._session_token(),
                                 q.get("installation_id",""),
-                                q.get("state",""))
+                                q.get("state",""),
+                                is_admin=info.get("is_admin") is True)
                             self._web_redirect(
                                 "/github?msg=GitHub+connected")
                     except GithubAppConfigError as e:

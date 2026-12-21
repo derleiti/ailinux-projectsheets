@@ -3541,6 +3541,66 @@ class Board:
                                 wp_id=None):
         self._require_owner(user, pid, wp_id)
         return self.auto_reprompt_pause_agent(user, pid, agent, paused)
+    def web_oauth_connection_inventory(self, user, wp_id=None, now=None):
+        """Read-only owner view of OAuth registrations and live grants.
+        Credentials are never returned. Connection ownership requires a
+        consumed consent code matching this human, not a name prefix.
+        A registration can have multiple active token families; grants
+        are agent-wide and are not the refresh token's old project list.
+        """
+        if not user:
+            return []
+        now = time.time() if now is None else now
+        with self.lock:
+            projects = [p for p in self.owner_projects(user, wp_id)
+                        if p["owner_wp_id"] is None
+                        or p["owner_wp_id"] == wp_id]
+            rows = self.db.execute(
+                """WITH live AS (
+                    SELECT agent,client_id,family_id FROM oauth_refresh_tokens
+                    WHERE revoked=0 AND expires_at>? AND resource=?
+                    UNION
+                    SELECT agent,client_id,family_id FROM oauth_tokens
+                    WHERE revoked=0 AND (expires_at IS NULL OR expires_at>?)
+                    AND resource=?
+                )
+                SELECT l.agent,l.client_id,c.client_name,
+                       COUNT(DISTINCT l.family_id) AS families
+                FROM live l JOIN oauth_clients c ON c.client_id=l.client_id
+                WHERE EXISTS (
+                    SELECT 1 FROM oauth_codes oc
+                    WHERE oc.agent=l.agent AND oc.client_id=l.client_id
+                      AND oc.used=1 AND
+                      ((? IS NOT NULL AND oc.human_wp_id=?)
+                       OR (? IS NULL AND oc.human_wp_id IS NULL
+                           AND oc.human_login=?))
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM oauth_codes other
+                    WHERE other.agent=l.agent AND other.client_id=l.client_id
+                      AND other.used=1 AND other.human_wp_id IS NOT NULL
+                      AND (? IS NULL OR other.human_wp_id<>?)
+                )
+                GROUP BY l.agent,l.client_id,c.client_name
+                ORDER BY c.client_name,l.agent,l.client_id""",
+                (now, RESOURCE_URL, now, RESOURCE_URL, wp_id, wp_id,
+                 wp_id, user, wp_id, wp_id)
+            ).fetchall()
+            totals = {}
+            for r in rows:
+                totals[r["agent"]] = (totals.get(r["agent"], 0)
+                                      + max(1, r["families"]))
+            return [
+                {"agent": r["agent"], "client_name": r["client_name"],
+                 "registration": r["client_id"],
+                 "active_families": r["families"],
+                 "shared_identity": totals[r["agent"]] > 1,
+                 "projects": [{"id": p["id"], "name": p["name"],
+                               "role": self.role(r["agent"], p["id"])}
+                              for p in projects]}
+                for r in rows
+            ]
+
     def agent_client_name(self, agent):
         """Client name (ChatGPT, Grok, ...) behind an agent identity,
         from its newest OAuth token; "" for legacy/manual grants."""
@@ -5752,6 +5812,43 @@ def source_browse_ui(board, user, pid, path="", wp_id=None,
                   return_to="/web/source?" + urlencode(
                       {"project_id": pid, "path": path})).encode()
 
+def _oauth_connection_inventory_section(board, user, wp_id):
+    connections = board.web_oauth_connection_inventory(user, wp_id)
+    out = ['<section class="card"><h2>OAuth connections and project access</h2>'
+           '<p class="muted small">Current effective project grants, not '
+           'the original consent selection. New projects are not granted '
+           'automatically. Access is shared by connections with the same '
+           'agent identity; revocation affects that identity.</p>']
+    if not connections:
+        out.append('<p class="muted">No active OAuth connection with a '
+                   'verified consent record for this account.</p>')
+    for c in connections:
+        granted = sum(p["role"] is not None for p in c["projects"])
+        name = html.escape(c["client_name"])
+        agent = html.escape(c["agent"])
+        reg = html.escape(c["registration"])
+        out.append(f'<article class="entry"><h3>{name}</h3>'
+                   f'<p class="muted small">{agent} · registration '
+                   f'{reg} · {c["active_families"]} active token families</p>'
+                   f'<p><strong>{granted}/{len(c["projects"])} '
+                   'projects granted</strong></p>')
+        if c["shared_identity"]:
+            out.append('<p class="notice">Shared agent identity: this '
+                       'grant list applies to its other connections too.</p>')
+        out.append('<ul class="plain">')
+        for p in c["projects"]:
+            name = html.escape(p["name"])
+            state = (html.escape(p["role"]) if p["role"] is not None
+                     else "Not granted")
+            out.append(f'<li>{name} — {state}</li>')
+        out.append('</ul><p class="muted small">To authorize additional '
+                   'projects, reconnect through your AI client and '
+                   'explicitly select them on the existing consent page.'
+                   '</p></article>')
+    out.append('</section>')
+    return "".join(out)
+
+
 def _grants_section(board, p, csrf, paused):
     pid = p["id"]
     grants = board.db.execute(
@@ -6461,6 +6558,7 @@ def web_ui(board, user=None, csrf="", message="", wp_id=None,
 
     elif tab == "connect":
         out.append(connect_ai_ui())
+        out.append(_oauth_connection_inventory_section(board, user, wp_id))
         if focus:
             out.append(f'<h2>Grants for '
                        f'{html.escape(focus["name"])}</h2>')

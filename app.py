@@ -3569,18 +3569,19 @@ class Board:
                     eid = cur.lastrowid
                 if self._github_project_columns_exist():
                     # Slice 2 columns: public import refreshes owner/
-                    # visibility/sync time but never clears an
-                    # installation link or its access state.
+                    # visibility but never clears an installation
+                    # link or its access state. F10: import is not
+                    # a mirror sync, so github_synced_at is left
+                    # untouched (NULL until a real sync sets it).
                     owner_login = str(
                         (repo.get("owner") or {}).get("login") or "")
                     self.db.execute(
                         "UPDATE projects SET github_repo_id=?,"
                         "github_url=?,github_entry_id=?,github_manual=?,"
-                        "github_owner=?,github_visibility='public',"
-                        "github_synced_at=? WHERE id=?",
+                        "github_owner=?,github_visibility='public' "
+                        "WHERE id=?",
                         (repo.get("id"), url, eid,
-                         1 if manual else 0, owner_login, time.time(),
-                         pid))
+                         1 if manual else 0, owner_login, pid))
                 else:
                     self.db.execute(
                         "UPDATE projects SET github_repo_id=?,github_url=?,"

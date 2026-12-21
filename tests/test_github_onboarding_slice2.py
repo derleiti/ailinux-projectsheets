@@ -295,6 +295,34 @@ class Import(Slice2Base):
             (pid,)).fetchone()))
         self.assertNotIn(TOKEN, self.db_text(board))
 
+    def test_public_import_does_not_set_synced_at(self):
+        # F10 (Mistral LOW): the public github_import() is not a
+        # mirror sync and must not set github_synced_at. It stays
+        # NULL after import, and a re-import after a real sync
+        # (timestamp present) leaves that timestamp unchanged.
+        board = self.make_board()
+        board.github_fetcher = lambda username, page: (
+            [repo(201, "pub-one", private=False)] if page == 1
+            else [])
+        result = board.github_import("markus", "derleiti")
+        self.assertEqual(1, result["created"])
+        pid = result["project_ids"][0]
+        row = board.db.execute(
+            "SELECT github_owner,github_visibility,github_synced_at "
+            "FROM projects WHERE id=?", (pid,)).fetchone()
+        self.assertEqual(("derleiti", "public"), tuple(row)[:2])
+        self.assertIsNone(row[2])
+        # Simulate the timestamp a real mirror sync would set.
+        board.db.execute(
+            "UPDATE projects SET github_synced_at=? WHERE id=?",
+            (12345.0, pid))
+        board.db.commit()
+        again = board.github_import("markus", "derleiti")
+        self.assertEqual(1, again["updated"])
+        self.assertEqual(12345.0, board.db.execute(
+            "SELECT github_synced_at FROM projects WHERE id=?",
+            (pid,)).fetchone()[0])
+
     def test_adoption_skips_project_with_agent_grants(self):
         # Mistral F2: existing agent grants must not silently gain
         # access to private metadata/mirror via adoption.

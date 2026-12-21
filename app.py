@@ -212,19 +212,38 @@ WEB_SESSION_COOKIE = "ps_session"
 def _b64url_decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
-# GitHub App onboarding (Slice 1, dark by default). A dedicated GitHub
-# App installation per user/org; no PAT, no token field, no grants are
-# created by connecting. Slice 1 only connects/verifies/disconnects an
-# installation and provides the server-side token service for later
-# slices. Webhooks are registered dark: signature checked, then the
-# delivery is discarded unprocessed until Slice 3.
+# GitHub App onboarding (Slices 1+2, dark by default). A dedicated
+# GitHub App installation per user/org; no PAT, no token field, no
+# grants are created by connecting or importing. Slice 1 connects/
+# verifies/disconnects an installation and provides the server-side
+# token service. Slice 2 lists the installation's repositories
+# (paginated), imports only the owner's explicit selection (private
+# and org repos included, idempotent by GitHub repo id, existing
+# name/goal never overwritten) and syncs private mirrors with the
+# short-lived installation token only in an HTTP Authorization
+# header passed via git's environment config -- never in the remote
+# URL, .git/config, argv/process list, DB, audit or logs. Webhooks
+# are registered dark: signature checked, then the delivery is
+# discarded unprocessed until Slice 3.
 GITHUB_APP_STATE_TTL = 600
 GITHUB_APP_JWT_TTL = 600
 GITHUB_TOKEN_REFRESH_SKEW = 60
 GITHUB_API_BASE = "https://api.github.com"
+GITHUB_REPO_PAGE_SIZE = 100
+# Honest cap: a larger installation fails before anything is written
+# instead of importing a silent subset.
+GITHUB_REPO_MAX = 5000
 
 class GithubAppError(ValueError):
-    """GitHub App API/verification failure, message secret-free."""
+    """GitHub App API/verification failure, message secret-free.
+
+    status/retry_after carry the HTTP facts (rate limit, revoked
+    access) so callers can tell "access lost" from "try later"
+    without parsing the message."""
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 class GithubAppConfigError(RuntimeError):
     """Flag on but required GitHub App config missing/invalid."""
@@ -308,7 +327,10 @@ def _github_api_request(method, path, bearer, body=None):
     """One GitHub API call, fixed host, no redirects, secret-free
     errors. Bearer is an App JWT or installation token and is only
     ever sent in the Authorization header to api.github.com."""
-    if not re.fullmatch(r"/app/installations/\d+(/access_tokens)?", path):
+    if not (re.fullmatch(r"/app/installations/\d+(/access_tokens)?", path)
+            or re.fullmatch(
+                r"/installation/repositories\?per_page=100&page=\d+",
+                path)):
         raise GithubAppError("GitHub API path not allowed")
     data = None
     headers = {"Accept": "application/vnd.github+json",
@@ -324,13 +346,37 @@ def _github_api_request(method, path, bearer, body=None):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             raise GithubAppError("GitHub API redirect refused")
     opener = urllib.request.build_opener(_NoRedirect)
+    # A 100-repo page is larger than an installation/token answer.
+    limit = 4_000_000 if path.startswith("/installation/") else 1_000_000
     try:
         with opener.open(req, timeout=10) as resp:
-            payload = resp.read(1_000_000)
+            payload = resp.read(limit + 1)
     except urllib.error.HTTPError as e:
-        raise GithubAppError(f"GitHub API error: HTTP {e.code}")
+        headers = e.headers or {}
+        remaining = headers.get("X-RateLimit-Remaining")
+        retry_after = headers.get("Retry-After")
+        reset = headers.get("X-RateLimit-Reset")
+        if e.code in (403, 429) and (remaining == "0" or retry_after):
+            wait = None
+            if retry_after and str(retry_after).isdigit():
+                wait = int(retry_after)
+            elif reset and str(reset).isdigit():
+                wait = max(0, int(reset) - int(time.time()))
+            when = ""
+            if reset and str(reset).isdigit():
+                when = " Try again after " + time.strftime(
+                    "%Y-%m-%d %H:%M UTC", time.gmtime(int(reset))) + "."
+            elif wait is not None:
+                when = f" Try again in {wait} seconds."
+            raise GithubAppError(
+                "GitHub rate limit reached; nothing was imported or "
+                "changed." + when, status=e.code, retry_after=wait)
+        raise GithubAppError(f"GitHub API error: HTTP {e.code}",
+                             status=e.code)
     except (urllib.error.URLError, TimeoutError, OSError):
         raise GithubAppError("GitHub API unreachable")
+    if len(payload) > limit:
+        raise GithubAppError("GitHub API returned an unexpected response")
     try:
         result = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -3521,10 +3567,27 @@ class Board:
                         (pid, "status", title, body, user, "normal", "",
                          time.time(), time.time()))
                     eid = cur.lastrowid
-                self.db.execute(
-                    "UPDATE projects SET github_repo_id=?,github_url=?,"
-                    "github_entry_id=?,github_manual=? WHERE id=?",
-                    (repo.get("id"), url, eid, 1 if manual else 0, pid))
+                if self._github_project_columns_exist():
+                    # Slice 2 columns: public import refreshes owner/
+                    # visibility but never clears an installation
+                    # link or its access state. F10: import is not
+                    # a mirror sync, so github_synced_at is left
+                    # untouched (NULL until a real sync sets it).
+                    owner_login = str(
+                        (repo.get("owner") or {}).get("login") or "")
+                    self.db.execute(
+                        "UPDATE projects SET github_repo_id=?,"
+                        "github_url=?,github_entry_id=?,github_manual=?,"
+                        "github_owner=?,github_visibility='public' "
+                        "WHERE id=?",
+                        (repo.get("id"), url, eid,
+                         1 if manual else 0, owner_login, pid))
+                else:
+                    self.db.execute(
+                        "UPDATE projects SET github_repo_id=?,github_url=?,"
+                        "github_entry_id=?,github_manual=? WHERE id=?",
+                        (repo.get("id"), url, eid, 1 if manual else 0,
+                         pid))
                 self._audit(user, action, pid, eid, url)
                 own = self.owner_projects(user, wp_id)
                 by_repo_id = {p["github_repo_id"]: p for p in own
@@ -3568,9 +3631,36 @@ class Board:
         return {"agent":agent,"projects":[dict(r) for r in rows],"my_claims":claims,
                 "pending_approvals":pending,
                 "budget":self.budget_status(agent),"version":self.version}
-    # --- GitHub App onboarding Slice 1 (dark, flag-gated) ---
-    # Connecting an installation creates NO agent grants and imports
-    # nothing (Slice 2). Installation tokens live only in RAM cache.
+    # --- GitHub App onboarding Slices 1+2 (dark, flag-gated) ---
+    # Connecting/importing creates NO agent grants. Installation
+    # tokens live only in RAM cache. Migration is additive and runs
+    # only while the flag is on, so a fresh flag-off DB has neither
+    # the installations table nor the project columns. Rollback:
+    # flag off (UI/routes gone, data stays) and/or code rollback to
+    # the previous commit; the added table/columns are inert for old
+    # code and can be dropped manually after a DB backup.
+    def _github_project_columns_exist(self):
+        cols = {r[1] for r in self.db.execute(
+            "PRAGMA table_info(projects)")}
+        return "github_installation_id" in cols
+    def _github_ensure_project_columns(self):
+        cols = {r[1] for r in self.db.execute(
+            "PRAGMA table_info(projects)")}
+        for col, ddl in (
+                ("github_owner", "TEXT DEFAULT ''"),
+                ("github_visibility", "TEXT DEFAULT ''"),
+                ("github_installation_id", "INT"),
+                ("github_access_state", "TEXT DEFAULT 'never'"),
+                ("github_synced_at", "REAL")):
+            if col not in cols:
+                self.db.execute(
+                    f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS projects_github_repo_id "
+            "ON projects(github_repo_id)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS projects_github_installation "
+            "ON projects(github_installation_id)")
     def _github_ensure_table(self):
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS github_installations("
@@ -3583,6 +3673,7 @@ class Board:
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS github_installations_owner "
             "ON github_installations(owner_user_id,status)")
+        self._github_ensure_project_columns()
     def _github_require_enabled(self):
         if not self.github_app_enabled:
             raise KeyError("not_found")
@@ -3796,6 +3887,15 @@ class Board:
                 "UPDATE github_installations SET status='disconnected',"
                 "updated_at=? WHERE installation_id=?",
                 (time.time(), installation_id))
+            if self._github_project_columns_exist():
+                # Linked projects keep data and mirror; only the
+                # access state flips until a reconnect + re-import
+                # or a successful sync proves access again.
+                self.db.execute(
+                    "UPDATE projects SET "
+                    "github_access_state='lost' "
+                    "WHERE github_installation_id=?",
+                    (installation_id,))
             self._audit(str(user), "github_installation_disconnected",
                         detail=f"installation={installation_id} "
                                f"account={row['account_login']}")
@@ -3848,6 +3948,435 @@ class Board:
         with self._github_token_lock:
             self._github_token_cache[installation_id] = (token, expires_at)
         return token
+    def _github_installation_row(self, user, installation_id):
+        """Own installation row or KeyError not_found (foreign and
+        unknown installations are indistinguishable, no leak)."""
+        self._github_require_enabled()
+        try:
+            installation_id = int(installation_id)
+        except (TypeError, ValueError):
+            raise KeyError("not_found")
+        with self.lock:
+            self._github_ensure_table()
+            row = self.db.execute(
+                "SELECT * FROM github_installations "
+                "WHERE installation_id=? AND owner_user_id=?",
+                (installation_id, str(user))).fetchone()
+        if not row:
+            raise KeyError("not_found")
+        return row
+    @staticmethod
+    def _github_normalize_repo(raw):
+        """Validated repo dict from the installation API, or None.
+
+        Owner/name/full_name/html_url must agree exactly, so a
+        manipulated API answer cannot redirect imports or clones
+        anywhere but https://github.com/<owner>/<repo>. Private
+        wins over any inconsistent public flag."""
+        if not isinstance(raw, dict):
+            return None
+        repo_id = raw.get("id")
+        if not isinstance(repo_id, int) or isinstance(repo_id, bool) \
+                or repo_id <= 0:
+            return None
+        name = str(raw.get("name") or "")
+        owner = str((raw.get("owner") or {}).get("login") or "")
+        if not re.fullmatch(_GITHUB_OWNER_RE, owner) \
+                or not re.fullmatch(_GITHUB_REPO_RE, name) \
+                or name.endswith(".git") or name in (".", ".."):
+            return None
+        full_name = f"{owner}/{name}"
+        if raw.get("full_name") not in (None, full_name):
+            return None
+        url = f"https://github.com/{full_name}"
+        if raw.get("html_url") not in (None, url):
+            return None
+        visibility = str(raw.get("visibility") or "")
+        if raw.get("private") or visibility in ("private", "internal"):
+            visibility = "private"
+        elif visibility in ("", "public"):
+            visibility = "public"
+        else:
+            return None
+        def _count(key):
+            value = raw.get(key)
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) and value >= 0 else 0
+        def _text(key, limit):
+            value = raw.get(key)
+            if not isinstance(value, str):
+                return ""
+            return "".join(
+                c for c in value if c >= " " or c in "\n\t")[:limit]
+        return {
+            "id": repo_id, "name": name, "owner": owner,
+            "full_name": full_name, "html_url": url,
+            "visibility": visibility,
+            "private": visibility == "private",
+            "description": _text("description", 2000),
+            "language": _text("language", 100),
+            "default_branch": _text("default_branch", 200),
+            "archived": bool(raw.get("archived")),
+            "fork": bool(raw.get("fork")),
+            "open_issues_count": _count("open_issues_count"),
+            "stargazers_count": _count("stargazers_count"),
+            "forks_count": _count("forks_count"),
+            "pushed_at": _text("pushed_at", 40),
+        }
+    def github_list_installation_repositories(self, user,
+                                              installation_id):
+        """All repositories the installation may read, paginated.
+
+        Fetched completely before callers write anything: a rate
+        limit or a short page raises honestly and imports nothing
+        half-way. Foreign installation = not_found; own inactive
+        installation or a revoked token = "GitHub access lost".
+        The installation token is only the API Authorization header.
+        """
+        row = self._github_installation_row(user, installation_id)
+        installation_id = row["installation_id"]
+        if row["status"] != "active":
+            raise GithubAppError(
+                "GitHub access lost: this installation is not active "
+                f"({row['status']}); reconnect it on the GitHub page. "
+                "Existing projects and mirrors stay readable.")
+        try:
+            token = self.github_installation_token(
+                user, installation_id)
+            repos, seen, raw_count, total = [], set(), 0, None
+            page = 1
+            while True:
+                data = self._github_api(
+                    "GET",
+                    "/installation/repositories"
+                    f"?per_page={GITHUB_REPO_PAGE_SIZE}&page={page}",
+                    token)
+                if not isinstance(data, dict) \
+                        or not isinstance(
+                            data.get("repositories"), list) \
+                        or not isinstance(data.get("total_count"), int) \
+                        or isinstance(data.get("total_count"), bool) \
+                        or data["total_count"] < 0:
+                    raise GithubAppError(
+                        "GitHub API returned an unexpected response")
+                total = data["total_count"]
+                if total > GITHUB_REPO_MAX:
+                    raise GithubAppError(
+                        f"Installation exposes {total} repositories "
+                        f"(limit {GITHUB_REPO_MAX}); narrow the "
+                        "repository selection on GitHub first. "
+                        "Nothing was imported.")
+                batch = data["repositories"]
+                raw_count += len(batch)
+                for raw in batch:
+                    repo = self._github_normalize_repo(raw)
+                    if repo and repo["id"] not in seen:
+                        seen.add(repo["id"])
+                        repos.append(repo)
+                if raw_count >= total or not batch:
+                    break
+                page += 1
+                if page > GITHUB_REPO_MAX // GITHUB_REPO_PAGE_SIZE + 1:
+                    raise GithubAppError(
+                        "GitHub repository list is too large; "
+                        "nothing was imported.")
+            if raw_count < total:
+                raise GithubAppError(
+                    "GitHub repository list was incomplete; "
+                    "nothing was imported.")
+        except GithubAppError as e:
+            if e.status in (401, 404):
+                raise GithubAppError(
+                    "GitHub access lost: GitHub no longer accepts "
+                    "this installation (deleted, suspended or "
+                    "revoked); reconnect it on the GitHub page. "
+                    "Existing projects and mirrors stay readable.",
+                    status=e.status) from None
+            raise
+        repos.sort(key=lambda r: r["full_name"].lower())
+        with self.lock:
+            imported = {}
+            if self._github_project_columns_exist():
+                imported = {
+                    r[0]: r[1] for r in self.db.execute(
+                        "SELECT github_repo_id,id FROM projects "
+                        "WHERE owner=? AND github_repo_id IS NOT NULL",
+                        (str(user),))}
+        for repo in repos:
+            repo["imported_project_id"] = imported.get(repo["id"])
+        return {"installation": self._github_row_dict(row),
+                "repositories": repos, "total": len(repos)}
+    def _project_has_foreign_grants(self, pid, user):
+        # Any grant beyond the owner's own owner-grant means an
+        # agent (or another human) can already read this project.
+        return bool(self.db.execute(
+            "SELECT 1 FROM grants WHERE project_id=? "
+            "AND NOT (agent=? AND role='owner') LIMIT 1",
+            (pid, user)).fetchone())
+    def github_import_installation_repositories(
+            self, user, installation_id, repo_ids, wp_id=None):
+        """Import only the explicitly selected repositories.
+
+        Idempotent by GitHub repo id (then URL, then a manual
+        project with the same slug/name and no repo link yet).
+        Existing projects are adopted/updated without ever
+        overwriting name or goal. The full installation list is
+        fetched and the selection validated before any write, so a
+        rate limit or a deselected repo imports nothing half-way.
+        Creates no agent grants; private metadata lands only in the
+        owner's project and its status entry. Adoption never targets
+        a project that already has foreign agent grants (Mistral
+        F2): existing grants must not silently gain access to
+        private repo metadata or the private mirror, so a fresh
+        grant-free project is created instead. Re-import of an
+        already installation-linked repo stays an update."""
+        self._github_require_enabled()
+        if isinstance(repo_ids, (str, int)):
+            repo_ids = [repo_ids]
+        selected = []
+        for value in repo_ids or []:
+            try:
+                repo_id = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("invalid repository selection")
+            if repo_id <= 0:
+                raise ValueError("invalid repository selection")
+            if repo_id not in selected:
+                selected.append(repo_id)
+        if not selected:
+            raise ValueError(
+                "Select at least one repository to import; "
+                "nothing was imported.")
+        if len(selected) > GITHUB_REPO_MAX:
+            raise ValueError("too many repositories selected")
+        listing = self.github_list_installation_repositories(
+            user, installation_id)
+        installation = listing["installation"]
+        by_id = {r["id"]: r for r in listing["repositories"]}
+        missing = [i for i in selected if i not in by_id]
+        if missing:
+            raise GithubAppError(
+                "GitHub access lost: a selected repository is no "
+                "longer in this installation's selection; nothing "
+                "was imported. Reload the repository list and "
+                "select again.")
+        repos = [by_id[i] for i in selected]
+        for repo in repos:
+            self._check_secret(repo["name"], repo["description"],
+                               repo["full_name"])
+        created = adopted = updated = 0
+        project_ids = []
+        imported_at = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now_ts = time.time()
+        with self.lock:
+            self._github_ensure_table()
+            # Re-check ownership/state after the network fetch.
+            row = self._github_installation_row(
+                user, installation["installation_id"])
+            if row["status"] != "active":
+                raise GithubAppError(
+                    "GitHub access lost: this installation is not "
+                    "active; nothing was imported.")
+            own = self.owner_projects(user, wp_id)
+            by_repo_id = {p["github_repo_id"]: p for p in own
+                          if p.get("github_repo_id")}
+            by_url = {p["github_url"]: p for p in own
+                      if p.get("github_url")}
+            for repo in repos:
+                name, url = repo["name"], repo["html_url"]
+                slug = re.sub(r"[^a-z0-9]+", "-", name.lower()) \
+                    .strip("-") or "repo"
+                desc = repo["description"].strip()
+                goal = (desc + "\n" + url).strip()[:2000]
+                proj = by_repo_id.get(repo["id"]) or by_url.get(url)
+                manual = bool(proj and proj.get("github_manual"))
+                already_linked = bool(proj
+                    and proj.get("github_repo_id") == repo["id"]
+                    and proj.get("github_installation_id")
+                    == installation["installation_id"])
+                if proj is not None and not already_linked and \
+                        self._project_has_foreign_grants(
+                            proj["id"], user):
+                    # F2: do not adopt a grant-shared project.
+                    proj = None; manual = False
+                if proj is None:
+                    for cand in own:
+                        if not cand.get("github_repo_id") and (
+                                cand["slug"] == slug
+                                or cand["name"] == name) and not \
+                                self._project_has_foreign_grants(
+                                    cand["id"], user):
+                            proj = cand; manual = True; break
+                if proj is None:
+                    base, cand_slug, n = slug, slug, 2
+                    while self.db.execute(
+                            "SELECT 1 FROM projects WHERE slug=?",
+                            (cand_slug,)).fetchone():
+                        cand_slug = f"{base}-{n}"; n += 1
+                    pid = self.create_project(
+                        cand_slug, name, goal, user,
+                        owner_wp_id=wp_id)
+                    action = "github_installation_import_create"
+                    created += 1
+                else:
+                    pid = proj["id"]
+                    if proj.get("github_repo_id") == repo["id"] and \
+                            proj.get("github_installation_id") == \
+                            installation["installation_id"]:
+                        action = "github_installation_import_update"
+                        updated += 1
+                    else:
+                        action = "github_installation_import_adopt"
+                        adopted += 1
+                    # Name and goal are the owner's: never touched.
+                project_ids.append(pid)
+                synced_at = proj.get("github_synced_at") \
+                    if proj is not None and \
+                    action == "github_installation_import_update" \
+                    else None
+                body = "\n".join([
+                    f"Repository: {url}",
+                    f"Owner: {repo['owner']}",
+                    f"Description: {desc or '-'}",
+                    f"Language: {repo['language'] or '-'}",
+                    "Default branch: "
+                    f"{repo['default_branch'] or '-'}",
+                    f"Visibility: {repo['visibility']}",
+                    "Installation account: "
+                    f"{installation['account_login']} "
+                    f"({installation['account_type']})",
+                    "Open issues (incl. pull requests): "
+                    f"{repo['open_issues_count']}",
+                    f"Stars: {repo['stargazers_count']}",
+                    f"Forks: {repo['forks_count']}",
+                    f"Last push: {repo['pushed_at'] or '-'}",
+                    "Archived: "
+                    f"{'yes' if repo['archived'] else 'no'}",
+                    f"Fork: {'yes' if repo['fork'] else 'no'}",
+                    f"Imported at: {imported_at}",
+                ])
+                title = f"GitHub import: {repo['full_name']}"
+                entry_row = self.db.execute(
+                    "SELECT github_entry_id FROM projects WHERE id=?",
+                    (pid,)).fetchone()
+                eid = entry_row[0] if entry_row else None
+                entry = self.db.execute(
+                    "SELECT id FROM entries WHERE id=? "
+                    "AND project_id=?", (eid, pid)).fetchone() \
+                    if eid else None
+                if entry:
+                    self.db.execute(
+                        "UPDATE entries SET title=?,body=?,"
+                        "version=version+1,updated_at=? WHERE id=?",
+                        (title, body, time.time(), eid))
+                else:
+                    cur = self.db.execute(
+                        "INSERT INTO entries(project_id,sheet,title,"
+                        "body,author,priority,gate,created_at,"
+                        "updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (pid, "status", title, body, user, "normal",
+                         "", time.time(), time.time()))
+                    eid = cur.lastrowid
+                self.db.execute(
+                    "UPDATE projects SET github_repo_id=?,"
+                    "github_url=?,github_entry_id=?,github_manual=?,"
+                    "github_owner=?,github_visibility=?,"
+                    "github_installation_id=?,"
+                    "github_access_state='ok',github_synced_at=? "
+                    "WHERE id=?",
+                    (repo["id"], url, eid, 1 if manual else 0,
+                     repo["owner"], repo["visibility"],
+                     installation["installation_id"], synced_at, pid))
+                self._audit(
+                    user, action, pid, eid,
+                    f"{repo['full_name']} "
+                    f"visibility={repo['visibility']} "
+                    f"installation="
+                    f"{installation['installation_id']} "
+                    f"account={installation['account_login']}")
+                own = self.owner_projects(user, wp_id)
+                by_repo_id = {p["github_repo_id"]: p for p in own
+                              if p.get("github_repo_id")}
+                by_url = {p["github_url"]: p for p in own
+                          if p.get("github_url")}
+            self._audit(
+                user, "github_installation_import", None, None,
+                f"installation={installation['installation_id']} "
+                f"account={installation['account_login']}: "
+                f"{len(repos)} selected, {created} created, "
+                f"{adopted} adopted, {updated} updated")
+            self._bump(); self.db.commit()
+        return {"installation_id": installation["installation_id"],
+                "account_login": installation["account_login"],
+                "total": len(repos), "created": created,
+                "adopted": adopted, "updated": updated,
+                "project_ids": project_ids}
+    def _github_mark_access_lost(self, pid):
+        if self._github_project_columns_exist():
+            with self.lock:
+                self.db.execute(
+                    "UPDATE projects SET "
+                    "github_access_state='lost' WHERE id=?", (pid,))
+                self.db.commit()
+    def _github_sync_auth(self, user, row, owner, repo):
+        """Pre-sync access check for installation-linked projects.
+
+        Returns (owner, repo, extra_env, redact): the installation
+        must be active for this user and the repo (by GitHub repo
+        id, so renames heal) must still be in its selection.
+        Otherwise SourceSyncError "GitHub access lost", the project
+        is marked lost and the old mirror stays readable. A rate
+        limit is reported as itself and does not mark access lost.
+        The token travels only as an Authorization header in git's
+        environment config (GIT_CONFIG_*), never in argv, the
+        remote URL or .git/config."""
+        installation_id = row["github_installation_id"]
+        try:
+            listing = self.github_list_installation_repositories(
+                user, installation_id)
+        except KeyError:
+            self._github_mark_access_lost(row["id"])
+            raise SourceSyncError(
+                "GitHub access lost: the linked installation is "
+                "not active for this user; reconnect it on the "
+                "GitHub page. Previous mirror state kept and "
+                "readable.") from None
+        except GithubAppError as e:
+            if "access lost" in str(e):
+                self._github_mark_access_lost(row["id"])
+                raise SourceSyncError(
+                    str(e) + " Previous mirror state kept and "
+                    "readable.") from None
+            raise SourceSyncError(str(e)) from None
+        match = None
+        for candidate in listing["repositories"]:
+            if row["github_repo_id"] and \
+                    candidate["id"] == row["github_repo_id"]:
+                match = candidate; break
+            if not row["github_repo_id"] and \
+                    candidate["full_name"] == f"{owner}/{repo}":
+                match = candidate; break
+        if match is None:
+            self._github_mark_access_lost(row["id"])
+            raise SourceSyncError(
+                "GitHub access lost: this repository is no longer "
+                "in the installation's selection on GitHub; "
+                "re-select it there or reconnect on the GitHub "
+                "page. Previous mirror state kept and readable.")
+        token = self.github_installation_token(user, installation_id)
+        extra_env = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0":
+                "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": "Authorization: Bearer " + token,
+            # Never follow a redirect with the Authorization
+            # header attached; renames already healed via the API
+            # match above, so the clone URL is exact.
+            "GIT_CONFIG_KEY_1": "http.followRedirects",
+            "GIT_CONFIG_VALUE_1": "false",
+        }
+        return match, extra_env, (token,)
     def github_webhook_verify(self, raw_body, signature_header):
         """Dark webhook (Slice 1): HMAC-SHA256 signature check only.
         A valid delivery is discarded unprocessed until Slice 3."""
@@ -3889,14 +4418,25 @@ class Board:
                 "GIT_LITERAL_PATHSPECS": "1",
                 "GIT_LFS_SKIP_SMUDGE": "1",
                 "LC_ALL": "C"}
-    def _run_git(self, args, label, timeout=SOURCE_GIT_TIMEOUT):
+    def _run_git(self, args, label, timeout=SOURCE_GIT_TIMEOUT,
+                 extra_env=None, redact=()):
         """git via subprocess, fixed argv, no shell. Returns stdout
-        bytes; failures raise SourceSyncError with a short tail."""
+        bytes; failures raise SourceSyncError with a short tail.
+
+        extra_env carries the private-sync Authorization header via
+        GIT_CONFIG_* environment config: the token is in neither
+        argv (process list) nor .git/config, and redact scrubs it
+        from any git error tail before it can reach DB/audit/UI."""
+        env = self._git_env()
+        if extra_env:
+            env.update(extra_env)
         if self.git_runner is not None:  # tests only
+            if extra_env:
+                return self.git_runner(args, label, timeout, env)
             return self.git_runner(args, label, timeout)
         try:
             proc = subprocess.run(args, capture_output=True,
-                                  timeout=timeout, env=self._git_env())
+                                  timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             raise SourceSyncError(
                 f"git {label} timed out after {timeout}s; "
@@ -3905,6 +4445,9 @@ class Board:
             raise SourceSyncError(f"git {label} could not start: {e}")
         if proc.returncode != 0:
             tail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
+            for secret in redact:
+                if secret:
+                    tail = tail.replace(secret, "[redacted]")
             raise SourceSyncError(
                 f"git {label} failed: {tail or proc.returncode}")
         return proc.stdout
@@ -3925,11 +4468,21 @@ class Board:
                     pass
         return total
     def _source_row(self, pid):
+        # Slice 2 columns exist only once the flag was on; defaults
+        # keep flag-off/legacy DBs readable without creating them.
+        extra = (
+            "github_owner,github_visibility,github_installation_id,"
+            "github_access_state,github_synced_at"
+            if self._github_project_columns_exist() else
+            "'' AS github_owner,'' AS github_visibility,"
+            "NULL AS github_installation_id,"
+            "'never' AS github_access_state,"
+            "NULL AS github_synced_at")
         row = self.db.execute(
             "SELECT id,slug,name,github_url,github_repo_id,"
             "source_synced_at,source_commit,source_branch,source_status,"
             "source_error,source_commit_at,source_commit_subject,"
-            "source_readme_path "
+            f"source_readme_path,{extra} "
             "FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise KeyError(f"project {pid} not found")
@@ -3952,7 +4505,14 @@ class Board:
                "commit_subject": row["source_commit_subject"] or "",
                "synced_at": row["source_synced_at"],
                "error": row["source_error"] or "",
-               "readme_path": row["source_readme_path"] or None}
+               "readme_path": row["source_readme_path"] or None,
+               "github_owner": row["github_owner"] or "",
+               "github_visibility": row["github_visibility"] or "",
+               "github_installation_id":
+                   row["github_installation_id"],
+               "github_access_state":
+                   row["github_access_state"] or "never",
+               "github_synced_at": row["github_synced_at"]}
         return out
     def source_status(self, agent, pid):
         self._require(agent, pid)
@@ -3972,18 +4532,44 @@ class Board:
                 "project has no imported GitHub repository; "
                 "run the GitHub import first")
         owner, repo = parsed
-        url = source_clone_url(owner, repo)
-        proto = "https"
-        if self.source_remote_override is not None:
-            # Test seam only (local fixture repos). There is no API,
-            # form field or DB value that can set this in production;
-            # the clone URL above is otherwise always the fixed
-            # https://github.com/<owner>/<repo>.git shape.
-            url = self.source_remote_override(owner, repo)
-            proto = "file"
         if not self._source_lock.acquire(blocking=False):
             raise SourceSyncError("a source sync is already running")
         try:
+            # Slice 2: installation-linked projects (private or
+            # org) sync only while the installation is active for
+            # this user and the repo is still selected; the token
+            # then travels only as an env-config Authorization
+            # header. Public token-free sync is unchanged.
+            extra_env, redact, match = None, (), None
+            if row["github_installation_id"]:
+                if not self.github_app_enabled:
+                    self._github_mark_access_lost(pid)
+                    raise SourceSyncError(
+                        "GitHub access lost: GitHub App onboarding "
+                        "is disabled on this server; previous "
+                        "mirror state kept and readable.")
+                match, extra_env, redact = self._github_sync_auth(
+                    user, row, owner, repo)
+                owner, repo = match["owner"], match["name"]
+            elif row["github_visibility"] == "private":
+                self._github_mark_access_lost(pid)
+                raise SourceSyncError(
+                    "GitHub access lost: this private repository "
+                    "is not linked to an active GitHub "
+                    "installation; import it again from the GitHub "
+                    "page. Previous mirror state kept and "
+                    "readable.")
+            url = source_clone_url(owner, repo)
+            proto = "https"
+            if self.source_remote_override is not None:
+                # Test seam only (local fixture repos). There is no
+                # API, form field or DB value that can set this in
+                # production; the clone URL above is otherwise
+                # always the fixed
+                # https://github.com/<owner>/<repo>.git shape and
+                # never carries a token.
+                url = self.source_remote_override(owner, repo)
+                proto = "file"
             os.makedirs(self.mirror_dir, exist_ok=True)
             dest = self._mirror_path(pid)
             base = self._git_base(proto)
@@ -3993,7 +4579,8 @@ class Board:
                                       "origin", url], "remote")
                 self._run_git(base + ["-C", dest, "fetch", "--prune",
                                       "origin"], "fetch",
-                              timeout=SOURCE_SYNC_TIMEOUT)
+                              timeout=SOURCE_SYNC_TIMEOUT,
+                              extra_env=extra_env, redact=redact)
                 try:
                     self._run_git(base + ["-C", dest, "remote",
                                           "set-head", "origin",
@@ -4011,7 +4598,8 @@ class Board:
                     self._run_git(
                         base + ["clone", "--mirror", "--template=",
                                 "--", url, tmp], "clone",
-                        timeout=SOURCE_SYNC_TIMEOUT)
+                        timeout=SOURCE_SYNC_TIMEOUT,
+                        extra_env=extra_env, redact=redact)
                     if self._dir_size(tmp) > SOURCE_MAX_MIRROR_BYTES:
                         raise SourceSyncError(
                             "repository mirror exceeds the size limit "
@@ -4051,15 +4639,38 @@ class Board:
                     readme_path = entry["name"]
                     break
             with self.lock:
-                self.db.execute(
-                    "UPDATE projects SET source_synced_at=?,"
-                    "source_commit=?,source_branch=?,source_status='ok',"
-                    "source_error='',source_commit_at=?,"
-                    "source_commit_subject=?,source_readme_path=? "
-                    "WHERE id=?",
-                    (time.time(), commit, branch,
-                     float(commit_at) if commit_at.isdigit() else None,
-                     subject[:300], readme_path, pid))
+                if match is not None:
+                    # Access proven again; a rename/transfer or a
+                    # visibility flip heals the stored link (repo
+                    # id stayed the anchor during the check).
+                    self.db.execute(
+                        "UPDATE projects SET source_synced_at=?,"
+                        "source_commit=?,source_branch=?,"
+                        "source_status='ok',source_error='',"
+                        "source_commit_at=?,source_commit_subject=?,"
+                        "source_readme_path=?,github_repo_id=?,"
+                        "github_url=?,github_owner=?,"
+                        "github_visibility=?,"
+                        "github_access_state='ok',"
+                        "github_synced_at=? WHERE id=?",
+                        (time.time(), commit, branch,
+                         float(commit_at)
+                         if commit_at.isdigit() else None,
+                         subject[:300], readme_path, match["id"],
+                         match["html_url"], match["owner"],
+                         match["visibility"], time.time(), pid))
+                else:
+                    self.db.execute(
+                        "UPDATE projects SET source_synced_at=?,"
+                        "source_commit=?,source_branch=?,"
+                        "source_status='ok',"
+                        "source_error='',source_commit_at=?,"
+                        "source_commit_subject=?,source_readme_path=? "
+                        "WHERE id=?",
+                        (time.time(), commit, branch,
+                         float(commit_at)
+                         if commit_at.isdigit() else None,
+                         subject[:300], readme_path, pid))
                 self._audit(user, "source_sync", pid,
                             detail=f"{owner}/{repo} {commit[:12]}")
                 self._bump(); self.db.commit()
@@ -5636,7 +6247,17 @@ def source_section_ui(board, p, csrf, hidden=None):
         return "".join(out)
     out.append(
         f'<p>Repository: <a href="{html.escape(status["github_url"], quote=True)}">'
-        f'{html.escape(status["repository"])}</a></p>')
+        f'{html.escape(status["repository"])}</a>'
+        + (f' {_badge(status["github_visibility"], "blocked" if status["github_visibility"] == "private" else "done")}'
+           if status.get("github_visibility") else "")
+        + "</p>")
+    if status.get("github_access_state") == "lost":
+        out.append(
+            "<p class=\"notice\" role=\"alert\">GitHub access lost: "
+            "the linked installation is inactive or this repository "
+            "is no longer selected on GitHub. The existing mirror "
+            "stays readable; reconnect or re-select the repository "
+            "on the GitHub page, then sync again.</p>")
     if status["synced"]:
         out.append(
             f"<p>Mirror synced {_fmt_ts(status['synced_at'])} · "
@@ -5652,8 +6273,11 @@ def source_section_ui(board, p, csrf, hidden=None):
     if not status["synced"] and status["status"] != "error":
         out.append(
             "<p>Source mirror not synced yet. Syncing clones the "
-            "public repository into a read-only mirror on this "
-            "server; nothing is written to GitHub.</p>")
+            "repository into a read-only mirror on this server"
+            + (" using the short-lived GitHub App installation "
+               "token in an HTTP header only"
+               if status.get("github_installation_id") else "")
+            + "; nothing is written to GitHub.</p>")
     out.append(
         '<form class="inline" method="post" action="/web/source/sync">'
         + hidden(csrf_token=csrf, project_id=pid)
@@ -6173,10 +6797,15 @@ def _approval_cards(board, project_ids, csrf, names, limit=100):
         out.append('</article>')
     return "".join(out)
 
-def github_ui(board, user, csrf, theme=None, message=""):
-    """GitHub installations overview (Slice 1). Only rendered when the
-    flag is on and the user is signed in; shows own installations,
-    connect link and local disconnect. No tokens/secrets ever."""
+def github_ui(board, user, csrf, theme=None, message="",
+              selected_installation_id=None, repo_query=""):
+    """GitHub installations + repository selection (Slices 1+2).
+
+    Only rendered when the flag is on and the user is signed in.
+    The repository list is loaded per installation on an explicit
+    POST (private repo names never travel in a URL), filtered by a
+    server-side search, and imported only for checked boxes --
+    nothing is preselected. No tokens/secrets ever."""
     installations = board.github_list_installations(user)
     out = []
     if message:
@@ -6188,7 +6817,9 @@ def github_ui(board, user, csrf, theme=None, message=""):
         'once via the AILinux ProjectSheets GitHub App. ProjectSheets '
         'only gets read access (Metadata + Contents) to the '
         'repositories you select on GitHub. Connecting creates no AI '
-        'grants and imports nothing by itself.</p>'
+        'grants and imports nothing by itself; importing below '
+        'creates projects only for the repositories you check, and '
+        'still no AI grants.</p>'
         '<p><a class="btn" href="/github/connect">'
         'Connect GitHub account or organisation</a></p></section>')
     if not installations:
@@ -6206,6 +6837,14 @@ def github_ui(board, user, csrf, theme=None, message=""):
         else:
             settings = "https://github.com/settings/installations"
         disconnect = ""
+        select = ""
+        if inst["status"] == "active":
+            select = (
+                '<form method="post" action="/github/repositories">'
+                + _hidden(csrf_token=csrf,
+                          installation_id=inst["installation_id"])
+                + '<button type="submit">Select repositories to '
+                  'import</button></form>')
         if inst["status"] != "disconnected":
             disconnect = (
                 '<form method="post" action="/github/disconnect">'
@@ -6215,7 +6854,9 @@ def github_ui(board, user, csrf, theme=None, message=""):
                   'Disconnect locally</button></form>'
                   '<p class="muted small">Disconnecting only unlinks '
                   'ProjectSheets; it deletes nothing on GitHub and no '
-                  'projects or data here.</p>')
+                  'projects or data here. Linked projects are marked '
+                  '"GitHub access lost" and their mirrors stay '
+                  'readable.</p>')
         out.append(
             f'<article class="entry"><div class="meta">'
             f'{_badge(inst["account_type"])}'
@@ -6228,10 +6869,93 @@ def github_ui(board, user, csrf, theme=None, message=""):
             f'</p><p><a class="btn ghost" href="'
             f'{html.escape(settings, quote=True)}">'
             'Change repository selection on GitHub</a></p>'
-            f'{disconnect}</article>')
+            f'{select}{disconnect}</article>')
+    if selected_installation_id is not None:
+        out.append(_github_repo_selection_ui(
+            board, user, csrf, selected_installation_id, repo_query))
     return _shell("GitHub · ProjectSheets", "".join(out), user=user,
                   csrf=csrf, theme=theme, return_to="/github",
                   github_enabled=True).encode()
+
+def _github_repo_selection_ui(board, user, csrf, installation_id,
+                              query=""):
+    """Checkbox selection for one own installation. A foreign
+    installation raises KeyError (route answers not_found); rate
+    limits / lost access render as an honest error card."""
+    try:
+        listing = board.github_list_installation_repositories(
+            user, installation_id)
+    except GithubAppError as e:
+        return ('<section class="card"><h3>Repositories</h3>'
+                f'<p class="notice" role="alert">'
+                f'{html.escape(str(e))}</p></section>')
+    inst = listing["installation"]
+    repos = listing["repositories"]
+    query = str(query or "").strip()[:100]
+    shown = repos
+    if query:
+        needle = query.lower()
+        shown = [r for r in repos if needle in " ".join([
+            r["full_name"], r["owner"], r["name"],
+            r["language"], r["visibility"]]).lower()]
+    out = ['<section class="card"><h3>Repositories of '
+           f'{html.escape(inst["account_login"])} '
+           f'({html.escape(inst["account_type"])})</h3>'
+           '<p class="muted small">Only checked repositories become '
+           'projects. Nothing is preselected; importing creates no '
+           'AI grants, and re-importing updates the GitHub status '
+           'entry without overwriting a project name or goal you '
+           'edited.</p>'
+           '<form method="post" action="/github/repositories">'
+           + _hidden(csrf_token=csrf,
+                     installation_id=inst["installation_id"])
+           + '<label class="field"><span>Search repositories</span>'
+             f'<input type="search" name="q" maxlength="100" '
+             f'value="{html.escape(query, quote=True)}"></label>'
+             '<button type="submit" class="ghost">Search</button>'
+             '</form>']
+    if query:
+        out.append(f'<p class="muted small">{len(shown)} of '
+                   f'{len(repos)} repositories match; only shown, '
+                   'checked repositories are imported.</p>')
+    if not shown:
+        out.append('<div class="empty">No repositories in this '
+                   'installation selection'
+                   + (' match the search.' if query else
+                      '. Select repositories on GitHub first.')
+                   + '</div></section>')
+        return "".join(out)
+    out.append('<form method="post" action="/github/import">'
+               + _hidden(csrf_token=csrf,
+                         installation_id=inst["installation_id"]))
+    for repo in shown:
+        badges = [_badge(repo["visibility"],
+                         "blocked" if repo["private"] else "done")]
+        if repo["archived"]:
+            badges.append(_badge("archived"))
+        if repo["fork"]:
+            badges.append(_badge("fork"))
+        if repo.get("imported_project_id"):
+            badges.append(_badge("already imported", "done"))
+        meta = " · ".join(x for x in [
+            "owner " + repo["owner"],
+            repo["language"] or "no language",
+            "default branch " + (repo["default_branch"] or "-"),
+        ] if x)
+        desc = (f'<span class="muted small">'
+                f'{html.escape(repo["description"])}</span>'
+                if repo["description"] else "")
+        out.append(
+            '<label class="field"><span>'
+            f'<input type="checkbox" name="repo_ids" '
+            f'value="{int(repo["id"])}"> '
+            f'{html.escape(repo["full_name"])} '
+            + "".join(badges)
+            + f'</span><span class="muted small">'
+              f'{html.escape(meta)}</span>{desc}</label>')
+    out.append('<button type="submit">Import selected '
+               'repositories</button></form></section>')
+    return "".join(out)
 
 def web_ui(board, user=None, csrf="", message="", wp_id=None,
            tab="overview", project_id=None, q="", theme=None):
@@ -6838,8 +7562,12 @@ class H(BaseHTTPRequestHandler):
             body=json.loads(raw)
         except json.JSONDecodeError:
             form=parse_qs(raw.decode())
-            body={k:(v if k in ("project_ids","projectsheets_projects") and len(v)>1
+            body={k:(v if k in ("project_ids","projectsheets_projects",
+                                 "repo_ids") and len(v)>1
                      else v[0]) for k,v in form.items()}
+            if "repo_ids" in body and not isinstance(
+                    body["repo_ids"], list):
+                body["repo_ids"]=[body["repo_ids"]]
             if "project_ids" not in body and "projectsheets_projects" in body:
                 body["project_ids"]=body["projectsheets_projects"]
         try:
@@ -7009,6 +7737,46 @@ class H(BaseHTTPRequestHandler):
                 return self._web_redirect(
                     "/?msg=Signed+in",
                     cookie=self._session_cookie(result["session_token"]))
+            if path in ("/github/repositories","/github/import"):
+                # Slice 2 dark: flag off = 404 like an unknown path.
+                # Selection/import are POST-only so private repo
+                # names and the search text never travel in a URL.
+                if not BOARD.github_app_enabled:
+                    return self._j(404,{"error":"not found"})
+                user,wp_id=self._require_web_session(body)
+                try:
+                    BOARD.github_require_configured()
+                    if path=="/github/repositories":
+                        data=github_ui(
+                            BOARD,user,
+                            BOARD.web_csrf_token(
+                                self._session_token()),
+                            theme=self._theme(),
+                            selected_installation_id=body.get(
+                                "installation_id",""),
+                            repo_query=str(body.get("q",""))[:100])
+                        return self._html(200,data)
+                    result=BOARD.github_import_installation_repositories(
+                        user,body.get("installation_id",""),
+                        body.get("repo_ids") or [],wp_id=wp_id)
+                except GithubAppConfigError as e:
+                    return self._html(503,_error_page(
+                        "ProjectSheets","GitHub not configured",
+                        str(e),back="/github",label="Back to GitHub",
+                        theme=self._theme(),return_to="/github"))
+                except (GithubAppError,ValueError) as e:
+                    return self._html(400,_error_page(
+                        "ProjectSheets","GitHub import failed",
+                        str(e),back="/github",label="Back to GitHub",
+                        theme=self._theme(),return_to="/github"))
+                except KeyError:
+                    return self._j(404,{"error":"not_found"})
+                return self._web_redirect(
+                    "/github?msg=Imported+"
+                    f"{result['total']}+selected+repositories+"
+                    f"({result['created']}+new,+"
+                    f"{result['adopted']}+adopted,+"
+                    f"{result['updated']}+updated)")
             if path=="/github/disconnect":
                 if not BOARD.github_app_enabled:
                     return self._j(404,{"error":"not found"})
@@ -7225,7 +7993,9 @@ class H(BaseHTTPRequestHandler):
         if isinstance(body,dict):
             rid = str(body.get("request_id")
                       or body.get("projectsheets_consent") or "")
-        if path.startswith("/oauth/consent/") and rid:
+        if path.startswith("/github"):
+            back, label = "/github", "Back to GitHub"
+        elif path.startswith("/oauth/consent/") and rid:
             back = "/oauth/consent?" + urlencode({"request_id":rid})
             label = "Back to sign-in and project selection"
         elif path.startswith("/oauth/consent/"):
